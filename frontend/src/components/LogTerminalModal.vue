@@ -5,12 +5,19 @@
       <div v-for="(line, idx) in lines" :key="idx" class="log-line">{{ line }}</div>
     </div>
     <template #footer>
-      <n-space justify="space-between">
-        <div>
+      <n-space justify="space-between" align="center">
+        <n-space align="center" :size="8">
+          <n-tag
+            v-if="taskKey || lines.length > 0"
+            size="small"
+            :type="terminalState === 'failed' ? 'error' : terminalState === 'success' ? 'success' : 'info'"
+          >
+            {{ terminalState === 'failed' ? '已失败' : terminalState === 'success' ? '已完成' : '执行中...' }}
+          </n-tag>
           <n-button v-if="canCancel" type="error" secondary size="small" :loading="cancelling" @click="cancelTask">
             终止运行中任务
           </n-button>
-        </div>
+        </n-space>
         <n-button @click="$emit('update:show', false)">关闭</n-button>
       </n-space>
     </template>
@@ -39,17 +46,25 @@ const boxRef = ref<HTMLElement | null>(null)
 const cancelling = ref(false)
 let unsub: (() => void) | null = null
 
-const isFinished = computed(() => {
-  if (lines.value.length === 0) return false
-  const last = lines.value[lines.value.length - 1]
-  return (
-    last.includes('DONE') ||
-    last.includes('FAILED:') ||
-    last.includes('备份全流程成功完成') ||
-    last.includes('ERROR:') ||
-    last.includes('已按策略跳过')
-  )
+const terminalState = computed<'running' | 'success' | 'failed'>(() => {
+  if (lines.value.some((l) => l.includes('ERROR:') || l.includes('FAILED:') || l.includes('任务已被操作员终止'))) {
+    return 'failed'
+  }
+  if (
+    lines.value.some(
+      (l) =>
+        l.includes('DONE') ||
+        l.includes('备份全流程成功完成') ||
+        l.includes('已按策略跳过') ||
+        l.includes('全部恢复步骤执行完毕')
+    )
+  ) {
+    return 'success'
+  }
+  return 'running'
 })
+
+const isFinished = computed(() => lines.value.length > 0 && terminalState.value !== 'running')
 
 const canCancel = computed(() => Boolean(props.taskKey) && !isFinished.value)
 

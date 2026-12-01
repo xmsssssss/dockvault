@@ -28,6 +28,7 @@ type UploadOptions struct {
 	RateLimitKB int
 	MaxRetries  int
 	OnProgress  func(written, total int64)
+	OnRetry     func(attempt int, wait time.Duration, err error)
 }
 
 // Provider is the unified interface for OpenList API, WebDAV, and local storage targets.
@@ -101,6 +102,10 @@ func joinRemote(base, rel string) string {
 
 // withRetry retries transient upload/network operations with exponential backoff.
 func withRetry(ctx context.Context, maxRetries int, fn func(attempt int) error) error {
+	return withRetryNotify(ctx, maxRetries, nil, fn)
+}
+
+func withRetryNotify(ctx context.Context, maxRetries int, onRetry func(attempt int, wait time.Duration, err error), fn func(attempt int) error) error {
 	if maxRetries < 1 {
 		maxRetries = 1
 	}
@@ -118,6 +123,9 @@ func withRetry(ctx context.Context, maxRetries int, fn func(attempt int) error) 
 			wait := time.Duration(1<<i) * 5 * time.Second
 			if wait > 60*time.Second {
 				wait = 60 * time.Second
+			}
+			if onRetry != nil {
+				onRetry(i+1, wait, lastErr)
 			}
 			timer := time.NewTimer(wait)
 			select {

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -130,6 +131,71 @@ func TestOpenListAPIMock(t *testing.T) {
 	}
 	if _, ok := files[remoteFile]; ok {
 		t.Fatal("expected remote file to be deleted")
+	}
+}
+
+func TestOpenListPostUploadTimeParseQuirk(t *testing.T) {
+	var mu sync.Mutex
+	files := map[string][]byte{}
+	putCalls := 0
+	srvURL := "http://openlist.mock"
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]string{"token": "tok-123"}})
+		case "/api/fs/list":
+			var body struct{ Path string }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			var content []map[string]any
+			for p, data := range files {
+				if filepath.Dir(p) == filepath.Clean(body.Path) || "/"+strings.Trim(filepath.Dir(p), "/\\") == filepath.Clean(body.Path) {
+					content = append(content, map[string]any{
+						"name":   filepath.Base(p),
+						"size":   len(data),
+						"is_dir": false,
+					})
+				}
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"content": content}})
+		case "/api/fs/put":
+			putCalls++
+			fp, _ := url.PathUnescape(r.Header.Get("File-Path"))
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			files[fp] = b
+			mu.Unlock()
+			// Simulate OpenList cloud189 post-upload timestamp parsing bug even though file succeeded
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    500,
+				"message": `parsing time "Dec 1, 2026, 1:26:07 PM +08" as "Jan 2, 2006 15:04:05 PM -07": cannot parse`,
+			})
+		}
+	})
+
+	prov := NewOpenListAPI(srvURL, "admin", "pass", "", "/天翼云盘", false)
+	prov.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Result(), nil
+	})
+
+	tmp := t.TempDir()
+	localFile := filepath.Join(tmp, "test.tar.zst")
+	_ = os.WriteFile(localFile, []byte("payload-123456"), 0o644)
+
+	ctx := context.Background()
+	if err := prov.UploadFile(ctx, localFile, "/天翼云盘/backup/test.tar.zst", UploadOptions{MaxRetries: 3}); err != nil {
+		t.Fatalf("expected upload verification to succeed despite OpenList time parse quirk, got: %v", err)
+	}
+	if putCalls != 1 {
+		t.Fatalf("expected 1 upload attempt without wasteful retries, got %d", putCalls)
+	}
+	if err := prov.WriteBytes(ctx, "/天翼云盘/backup/test.tar.zst.manifest.json", []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("expected WriteBytes verification to succeed, got: %v", err)
 	}
 }
 

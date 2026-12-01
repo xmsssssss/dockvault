@@ -242,6 +242,7 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 	}
 
 	finishWithErr := func(err error) (*models.BackupRecord, error) {
+		logf("ERROR: %v", err)
 		fin := time.Now()
 		rec.Status = "failed"
 		rec.FinishedAt = &fin
@@ -252,7 +253,6 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 		proj.LastStatus = "failed"
 		proj.LastRunAt = &fin
 		_ = m.DB.Model(&proj).Updates(map[string]any{"last_status": "failed", "last_run_at": fin}).Error
-		logf("ERROR: %v", err)
 		m.sendProjectNotification(ctx, settings, &proj, rec)
 		return rec, err
 	}
@@ -616,11 +616,18 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 		OnProgress: func(written, total int64) {
 			if total > 0 {
 				pct := written * 100 / total
-				if pct/10 != lastPct/10 || pct == 100 {
+				if pct == 100 && lastPct != 100 {
+					lastPct = pct
+					logf("上传进度: 100%% (%s / %s)，已发送至存储网关，等待远端写入确认...", formatBytes(written), formatBytes(total))
+				} else if pct != lastPct && pct/10 != lastPct/10 {
 					lastPct = pct
 					logf("上传进度: %d%% (%s / %s)", pct, formatBytes(written), formatBytes(total))
 				}
 			}
+		},
+		OnRetry: func(attempt int, wait time.Duration, err error) {
+			lastPct = -1
+			logf("第 %d 次上传失败 (%v)，%s 后自动重试...", attempt, err, wait.Round(time.Second))
 		},
 	})
 	if err != nil {

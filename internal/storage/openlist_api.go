@@ -212,11 +212,7 @@ func (o *OpenListAPI) UploadFile(ctx context.Context, localPath, remotePath stri
 		retries = 3
 	}
 
-	return withRetry(ctx, retries, func(_ int) error {
-		tok, err := o.ensureToken(ctx)
-		if err != nil {
-			return err
-		}
+	return withRetryNotify(ctx, retries, opts.OnRetry, func(_ int) error {
 		f, err := os.Open(localPath)
 		if err != nil {
 			return err
@@ -224,33 +220,7 @@ func (o *OpenListAPI) UploadFile(ctx context.Context, localPath, remotePath stri
 		defer f.Close()
 
 		reader := newThrottledReader(ctx, f, info.Size(), opts.RateLimitKB, opts.OnProgress)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, o.endpoint+"/api/fs/put", reader)
-		if err != nil {
-			return err
-		}
-		req.ContentLength = info.Size()
-		req.Header.Set("Authorization", tok)
-		req.Header.Set("File-Path", url.PathEscape(fullRemote))
-		req.Header.Set("Content-Type", "application/octet-stream")
-
-		resp, err := o.client.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-
-		var out openListResp
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			return fmt.Errorf("openlist upload decode (status %d): %w", resp.StatusCode, err)
-		}
-		if out.Code == 401 || resp.StatusCode == http.StatusUnauthorized {
-			_, _ = o.login(ctx)
-			return fmt.Errorf("openlist token expired")
-		}
-		if out.Code != 200 {
-			return fmt.Errorf("openlist upload failed (%d): %s", out.Code, out.Message)
-		}
-		return nil
+		return o.putStreamOnce(ctx, fullRemote, reader, info.Size())
 	})
 }
 
@@ -259,15 +229,22 @@ func (o *OpenListAPI) WriteBytes(ctx context.Context, remotePath string, data []
 	if err := o.MkdirAll(ctx, path.Dir(fullRemote)); err != nil {
 		return err
 	}
+	size := int64(len(data))
+	return withRetry(ctx, 2, func(_ int) error {
+		return o.putStreamOnce(ctx, fullRemote, bytes.NewReader(data), size)
+	})
+}
+
+func (o *OpenListAPI) putStreamOnce(ctx context.Context, fullRemote string, body io.Reader, size int64) error {
 	tok, err := o.ensureToken(ctx)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, o.endpoint+"/api/fs/put", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, o.endpoint+"/api/fs/put", body)
 	if err != nil {
 		return err
 	}
-	req.ContentLength = int64(len(data))
+	req.ContentLength = size
 	req.Header.Set("Authorization", tok)
 	req.Header.Set("File-Path", url.PathEscape(fullRemote))
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -277,14 +254,52 @@ func (o *OpenListAPI) WriteBytes(ctx context.Context, remotePath string, data []
 		return err
 	}
 	defer resp.Body.Close()
+
 	var out openListResp
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return err
+		return fmt.Errorf("openlist upload decode (status %d): %w", resp.StatusCode, err)
+	}
+	if out.Code == 401 || resp.StatusCode == http.StatusUnauthorized {
+		_, _ = o.login(ctx)
+		return fmt.Errorf("openlist token expired")
 	}
 	if out.Code != 200 {
-		return fmt.Errorf("openlist write bytes failed (%d): %s", out.Code, out.Message)
+		// OpenList cloud drivers (e.g. Tianyi Cloud 189) may throw a post-commit timestamp
+		// parsing error after the upload already succeeded on the remote backend.
+		if isOpenListPostUploadQuirk(out.Message) && o.verifyRemoteFileSize(ctx, fullRemote, size) {
+			return nil
+		}
+		return fmt.Errorf("openlist upload failed (%d): %s", out.Code, out.Message)
 	}
 	return nil
+}
+
+func isOpenListPostUploadQuirk(msg string) bool {
+	return strings.Contains(msg, "parsing time")
+}
+
+func (o *OpenListAPI) verifyRemoteFileSize(ctx context.Context, fullRemote string, expectedSize int64) bool {
+	dir := path.Dir(fullRemote)
+	base := path.Base(fullRemote)
+	for attempt := 0; attempt < 2; attempt++ {
+		if entries, err := o.List(ctx, dir); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir && entry.Name == base && entry.Size == expectedSize {
+					return true
+				}
+			}
+		}
+		if attempt == 0 {
+			timer := time.NewTimer(1500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false
+			case <-timer.C:
+			}
+		}
+	}
+	return false
 }
 
 func (o *OpenListAPI) getDownloadURL(ctx context.Context, remotePath string) (string, bool, error) {
