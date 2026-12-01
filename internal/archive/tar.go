@@ -77,6 +77,9 @@ func ComputeFingerprint(sources []SourceSpec) (string, error) {
 			if err != nil {
 				return nil
 			}
+			if fi.Mode()&os.ModeSocket != 0 {
+				return nil
+			}
 			records = append(records, fmt.Sprintf("%s/%s|%d|%d", src.Prefix, relSlash, fi.Size(), fi.ModTime().UnixNano()))
 			return nil
 		})
@@ -214,6 +217,9 @@ func PackArchive(destPath, compression string, sources []SourceSpec, extraFiles 
 			fi, err := os.Lstat(p)
 			if err != nil {
 				return err
+			}
+			if fi.Mode()&os.ModeSocket != 0 {
+				return nil
 			}
 			tarName := prefix + "/" + relSlash
 			if prefix == "" {

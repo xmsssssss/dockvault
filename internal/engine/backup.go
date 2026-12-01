@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"dockvault/internal/archive"
+	"dockvault/internal/config"
 	"dockvault/internal/crypto"
 	"dockvault/internal/db"
 	"dockvault/internal/docker"
@@ -96,10 +97,12 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 		}
 	}
 
+	selfIns, _ := m.Docker.InspectSelf(ctx)
+
 	for _, u := range proj.Units {
 		switch u.UnitType {
 		case "host_path":
-			if _, err := os.Stat(m.resolveAccessibleHostPath(u.SourcePath)); err == nil {
+			if _, err := os.Stat(m.resolveAccessibleHostPath(ctx, u.SourcePath)); err == nil {
 				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 宿主机路径可直接读取", u.Name))
 			} else if _, ok := m.Docker.ResolveHostPathForContainerPath(ctx, m.Cfg.TempDir); ok {
 				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 路径 (%s) 未直接挂载，备份时将自动通过 Docker Helper 只读代理读取", u.Name, u.SourcePath))
@@ -118,7 +121,7 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 			for _, v := range vols {
 				if v.Name == u.SourcePath {
 					found = true
-					if _, sErr := os.Stat(m.resolveAccessibleHostPath(v.Mountpoint)); sErr == nil {
+					if _, sErr := os.Stat(m.resolveAccessibleHostPath(ctx, v.Mountpoint)); sErr == nil {
 						res.Checks = append(res.Checks, fmt.Sprintf("[%s] Docker 卷可直接读取 (%s)", u.Name, v.Name))
 					} else {
 						res.Checks = append(res.Checks, fmt.Sprintf("[%s] Docker 卷存在 (%s)，将自动通过 Helper 代理读取", u.Name, v.Name))
@@ -141,17 +144,21 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 				res.Errors = append(res.Errors, fmt.Sprintf("[%s] 未找到容器 %s: %v", u.Name, target, err))
 			} else {
 				needHelper := 0
+				directCount := 0
 				for _, mp := range ins.Mounts {
-					if mp.Type != "tmpfs" && mp.Source != "" {
-						if _, sErr := os.Stat(m.resolveAccessibleHostPath(mp.Source)); sErr != nil {
-							needHelper++
-						}
+					if skip, _ := shouldSkipContainerMount(ins, selfIns, mp, m.Cfg); skip {
+						continue
+					}
+					if _, sErr := os.Stat(m.resolveAccessibleHostPath(ctx, mp.Source)); sErr != nil {
+						needHelper++
+					} else {
+						directCount++
 					}
 				}
 				if needHelper > 0 {
-					res.Checks = append(res.Checks, fmt.Sprintf("[%s] 容器 %s 在线 (其中 %d 个宿主机挂载将自动通过 Docker Helper 只读代理读取)", u.Name, target, needHelper))
+					res.Checks = append(res.Checks, fmt.Sprintf("[%s] 容器 %s 在线 (直接读取 %d 个, 通过 Docker Helper 只读代理读取 %d 个)", u.Name, target, directCount, needHelper))
 				} else {
-					res.Checks = append(res.Checks, fmt.Sprintf("[%s] 容器 %s 在线且所有挂载均可直接读取", u.Name, target))
+					res.Checks = append(res.Checks, fmt.Sprintf("[%s] 容器 %s 在线且可采集挂载 (%d 个) 均可直接读取", u.Name, target, directCount))
 				}
 			}
 		case "db_mysql", "db_postgres", "db_redis", "db_mongo", "db_sqlite":
@@ -320,11 +327,17 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 	}
 	defer resumeContainers()
 
+	selfIns, _ := m.Docker.InspectSelf(ctx)
+
 	switch proj.OrchestrationMode {
 	case "cold_stop":
 		for _, mc := range containersToManage {
 			ins, err := m.Docker.InspectContainer(ctx, mc.Name)
 			if err == nil && ins.State.Running {
+				if selfIns != nil && ins.ID == selfIns.ID {
+					logf("跳过停止 DockVault 自身容器 (%s)，以保证备份流程持续运行", mc.Name)
+					continue
+				}
 				logf("冷备模式: 停止容器 %s (StopOrder=%d)...", mc.Name, mc.StopOrder)
 				if err := m.Docker.StopContainer(ctx, mc.Name, 30); err != nil {
 					return finishWithErr(fmt.Errorf("stop container %s: %w", mc.Name, err))
@@ -336,6 +349,10 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 		for _, mc := range containersToManage {
 			ins, err := m.Docker.InspectContainer(ctx, mc.Name)
 			if err == nil && ins.State.Running && !ins.State.Paused {
+				if selfIns != nil && ins.ID == selfIns.ID {
+					logf("跳过暂停 DockVault 自身容器 (%s)，以保证备份流程持续运行", mc.Name)
+					continue
+				}
 				logf("冻结模式: 暂停容器 %s...", mc.Name)
 				if err := m.Docker.PauseContainer(ctx, mc.Name); err != nil {
 					return finishWithErr(fmt.Errorf("pause container %s: %w", mc.Name, err))
@@ -364,7 +381,7 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 			sources = append(sources, archive.SourceSpec{
 				Prefix:          unitPrefix,
 				SourcePath:      resolved,
-				ExcludePatterns: excludes,
+				ExcludePatterns: appendWorkDirExclude(workDir, resolved, excludes),
 			})
 			manifestUnits = append(manifestUnits, ManifestUnit{
 				Name:          u.Name,
@@ -395,7 +412,7 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 			sources = append(sources, archive.SourceSpec{
 				Prefix:          unitPrefix,
 				SourcePath:      resolved,
-				ExcludePatterns: excludes,
+				ExcludePatterns: appendWorkDirExclude(workDir, resolved, excludes),
 			})
 			manifestUnits = append(manifestUnits, ManifestUnit{
 				Name:          u.Name,
@@ -414,7 +431,10 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 				return finishWithErr(fmt.Errorf("inspect container %s: %w", target, err))
 			}
 			for mIdx, mp := range ins.Mounts {
-				if mp.Type == "tmpfs" || mp.Source == "" {
+				if skip, reason := shouldSkipContainerMount(ins, selfIns, mp, m.Cfg); skip {
+					if reason != "" {
+						logf("跳过挂载 %s (%s): %s", mp.Source, mp.Destination, reason)
+					}
 					continue
 				}
 				subPrefix := fmt.Sprintf("%s/mount_%02d", unitPrefix, mIdx+1)
@@ -430,7 +450,7 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 				sources = append(sources, archive.SourceSpec{
 					Prefix:          subPrefix,
 					SourcePath:      resolved,
-					ExcludePatterns: excludes,
+					ExcludePatterns: appendWorkDirExclude(workDir, resolved, excludes),
 				})
 				manifestUnits = append(manifestUnits, ManifestUnit{
 					Name:          fmt.Sprintf("%s (%s)", u.Name, mp.Destination),
@@ -870,9 +890,9 @@ func (m *Manager) sendProjectNotification(ctx context.Context, settings GlobalSe
 	})
 }
 
-// resolveAccessibleHostPath maps a host path if DockVault is running inside Docker with /host mount,
-// otherwise falls back to the direct path.
-func (m *Manager) resolveAccessibleHostPath(p string) string {
+// resolveAccessibleHostPath maps a host path if DockVault is running inside Docker with /host mount
+// or direct self bind mounts (e.g. /root/dockvault/data -> /app/data), otherwise falls back to the raw path.
+func (m *Manager) resolveAccessibleHostPath(ctx context.Context, p string) string {
 	if _, err := os.Stat(p); err == nil {
 		return p
 	}
@@ -880,19 +900,70 @@ func (m *Manager) resolveAccessibleHostPath(p string) string {
 	if _, err := os.Stat(candidate); err == nil {
 		return candidate
 	}
+	if m.Docker != nil {
+		if mapped, ok := m.Docker.ResolveContainerPathForHostPath(ctx, p); ok {
+			if _, err := os.Stat(mapped); err == nil {
+				return mapped
+			}
+		}
+	}
 	return p
 }
 
 // resolveOrStageSource returns a directly readable path inside DockVault when available,
 // or automatically stages an unmapped host bind/volume via a transient Alpine helper container.
 func (m *Manager) resolveOrStageSource(ctx context.Context, workDir, stageSlug, directPath, helperSource, displayPath string, logf func(string, ...any)) (string, error) {
-	resolved := m.resolveAccessibleHostPath(directPath)
+	resolved := m.resolveAccessibleHostPath(ctx, directPath)
 	if _, err := os.Stat(resolved); err == nil {
 		return resolved, nil
 	}
 	logf("路径 %s 未直接映射进 DockVault，自动通过临时 Helper 容器只读代理采集...", displayPath)
 	stageDir := filepath.Join(workDir, "helper_stage", stageSlug)
 	return m.Docker.StageHostPathViaHelper(ctx, m.Cfg.HelperImage, helperSource, stageDir)
+}
+
+func shouldSkipContainerMount(targetIns, selfIns *docker.ContainerInspect, mp docker.MountPoint, cfg *config.Config) (bool, string) {
+	if mp.Type == "tmpfs" || mp.Source == "" {
+		return true, ""
+	}
+	dst := filepath.ToSlash(filepath.Clean(mp.Destination))
+	src := filepath.ToSlash(filepath.Clean(mp.Source))
+	if dst == "/var/run/docker.sock" || src == "/var/run/docker.sock" || strings.HasSuffix(src, ".sock") || strings.HasSuffix(dst, ".sock") {
+		return true, "Docker/Unix Socket 挂载"
+	}
+	if fi, err := os.Stat(mp.Source); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		return true, "Socket 文件"
+	}
+	if selfIns != nil && targetIns != nil && targetIns.ID == selfIns.ID {
+		tempDir := ""
+		if cfg != nil && cfg.TempDir != "" {
+			tempDir = filepath.ToSlash(filepath.Clean(cfg.TempDir))
+		}
+		if tempDir != "" && dst == tempDir {
+			return true, "DockVault 自身临时工作目录"
+		}
+		if dst == "/host" || strings.HasPrefix(dst, "/host/") || dst == "/var/lib/docker/volumes" {
+			return true, "DockVault 宿主机只读发现目录"
+		}
+	}
+	return false, ""
+}
+
+func appendWorkDirExclude(workDir, resolvedSource string, excludes []string) []string {
+	cleanWork := filepath.Clean(workDir)
+	cleanSrc := filepath.Clean(resolvedSource)
+	rel, err := filepath.Rel(cleanSrc, cleanWork)
+	if err != nil {
+		return excludes
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "." || strings.HasPrefix(relSlash, "..") {
+		return excludes
+	}
+	out := make([]string, len(excludes), len(excludes)+1)
+	copy(out, excludes)
+	out = append(out, strings.TrimSuffix(relSlash, "/")+"/")
+	return out
 }
 
 type managedContainer struct {

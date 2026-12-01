@@ -144,3 +144,32 @@ func TestBackupRetentionVerifyRestoreAndSelfBackup(t *testing.T) {
 		t.Fatalf("RunSelfBackup failed: %v %+v", err, selfRec)
 	}
 }
+
+func TestSelfBackupMountGuards(t *testing.T) {
+	self := &docker.ContainerInspect{ID: "self-id"}
+	other := &docker.ContainerInspect{ID: "other-id"}
+	cfg := &config.Config{DataDir: "/app/data", TempDir: "/app/tmp"}
+
+	// DockVault self container should keep /app/data but skip tmp, host mirrors, and docker.sock
+	if skip, _ := shouldSkipContainerMount(self, self, docker.MountPoint{Type: "bind", Source: "/root/dockvault/data", Destination: "/app/data"}, cfg); skip {
+		t.Fatal("expected /app/data mount on self container NOT to be skipped")
+	}
+	for _, dst := range []string{"/app/tmp", "/host/opt/docker", "/var/lib/docker/volumes", "/var/run/docker.sock"} {
+		if skip, _ := shouldSkipContainerMount(self, self, docker.MountPoint{Type: "bind", Source: "/x", Destination: dst}, cfg); !skip {
+			t.Fatalf("expected %s on self container to be skipped", dst)
+		}
+	}
+	// Other containers still skip sockets but keep normal mounts
+	if skip, _ := shouldSkipContainerMount(other, self, docker.MountPoint{Type: "bind", Source: "/root/app/data", Destination: "/data"}, cfg); skip {
+		t.Fatal("expected normal mount on other container NOT to be skipped")
+	}
+	if skip, _ := shouldSkipContainerMount(other, self, docker.MountPoint{Type: "bind", Source: "/var/run/docker.sock", Destination: "/var/run/docker.sock"}, cfg); !skip {
+		t.Fatal("expected docker.sock on other container to be skipped")
+	}
+
+	// Exclude active workDir if backing up a parent path
+	ex := appendWorkDirExclude("/app/tmp/dv-p2-123", "/app/tmp", []string{"*.log"})
+	if len(ex) != 2 || ex[1] != "dv-p2-123/" {
+		t.Fatalf("expected workDir exclude dv-p2-123/, got %+v", ex)
+	}
+}

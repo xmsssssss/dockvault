@@ -79,6 +79,10 @@ func TestMatchHostMountAndStageHelper(t *testing.T) {
 		t.Fatal("expected ResolveHostPathForContainerPath to resolve /app/tmp")
 	}
 
+	if got, ok := matchContainerPath(mounts, "/root/dockvault/data/backup.db"); !ok || got != "/app/data/backup.db" {
+		t.Fatalf("unexpected matchContainerPath result: ok=%v got=%q", ok, got)
+	}
+
 	// Test RunHelperContainer directly for unmapped source bind
 	_, err := client.RunHelperContainer(t.Context(), "alpine:3.20", []string{"/root/new-api/data:/src:ro", "/root/dockvault/tmp/s:/dst"}, []string{"sh", "-c", "true"})
 	if err != nil {

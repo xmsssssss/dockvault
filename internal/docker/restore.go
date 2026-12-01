@@ -37,6 +37,11 @@ func (c *Client) PutContainerArchive(ctx context.Context, container, destPath st
 	return nil
 }
 
+// InspectSelf returns the ContainerInspect metadata of the currently running DockVault container, if applicable.
+func (c *Client) InspectSelf(ctx context.Context) (*ContainerInspect, error) {
+	return c.inspectSelfContainer(ctx)
+}
+
 func (c *Client) inspectSelfContainer(ctx context.Context) (*ContainerInspect, error) {
 	var candidates []string
 	if hostname, err := os.Hostname(); err == nil && hostname != "" {
@@ -88,6 +93,35 @@ func matchHostMount(mounts []MountPoint, localPath string) (string, bool) {
 	return "", false
 }
 
+// ResolveContainerPathForHostPath checks if a host path is already bind-mounted into the running DockVault
+// container (e.g. /root/dockvault/data -> /app/data) so it can be read directly without a Helper container.
+func (c *Client) ResolveContainerPathForHostPath(ctx context.Context, hostPath string) (string, bool) {
+	ins, err := c.inspectSelfContainer(ctx)
+	if err != nil {
+		return "", false
+	}
+	return matchContainerPath(ins.Mounts, hostPath)
+}
+
+func matchContainerPath(mounts []MountPoint, hostPath string) (string, bool) {
+	cleaned := filepath.ToSlash(filepath.Clean(hostPath))
+	for _, m := range mounts {
+		if m.Source == "" || m.Destination == "" || m.Type == "tmpfs" {
+			continue
+		}
+		src := filepath.ToSlash(filepath.Clean(m.Source))
+		dst := filepath.ToSlash(filepath.Clean(m.Destination))
+		if cleaned == src {
+			return dst, true
+		}
+		if strings.HasPrefix(cleaned, src+"/") {
+			rel := strings.TrimPrefix(cleaned, src)
+			return dst + rel, true
+		}
+	}
+	return "", false
+}
+
 // StageHostPathViaHelper mounts an unmapped host directory, host file, or Docker volume read-only into an
 // ephemeral Alpine container and copies its contents into localStageDir/data for packing.
 func (c *Client) StageHostPathViaHelper(ctx context.Context, helperImage, hostOrVolSource, localStageDir string) (string, error) {
@@ -98,11 +132,27 @@ func (c *Client) StageHostPathViaHelper(ctx context.Context, helperImage, hostOr
 	if !ok {
 		return "", fmt.Errorf("宿主机路径 %s 未直接挂载到 DockVault，且无法定位临时目录 (%s) 的宿主机映射以启动 Helper 容器", hostOrVolSource, localStageDir)
 	}
+	cleanSrc := filepath.ToSlash(filepath.Clean(hostOrVolSource))
+	cleanStage := filepath.ToSlash(filepath.Clean(hostStageDir))
+	if cleanSrc == cleanStage {
+		return "", fmt.Errorf("cannot stage directory into itself (%s)", cleanSrc)
+	}
 	binds := []string{
 		hostOrVolSource + ":/src:ro",
 		hostStageDir + ":/dst",
 	}
-	script := "set -e; if [ -d /src ]; then mkdir -p /dst/data && cp -a /src/. /dst/data/; else cp -a /src /dst/data; fi"
+	var script string
+	if strings.HasPrefix(cleanStage, cleanSrc+"/") {
+		// Prevent recursion when the staging directory sits inside the source directory.
+		relStage := strings.TrimPrefix(cleanStage, cleanSrc+"/")
+		topRel := strings.SplitN(relStage, "/", 2)[0]
+		script = fmt.Sprintf(
+			"set -e; if [ -d /src ]; then mkdir -p /dst/data && tar -C /src --exclude=%s --exclude=%s -cf - . | tar -C /dst/data -xf -; else cp -a /src /dst/data; fi",
+			shellQuote("./"+relStage), shellQuote("./"+topRel+"/helper_stage"),
+		)
+	} else {
+		script = "set -e; if [ -d /src ]; then mkdir -p /dst/data && cp -a /src/. /dst/data/; else cp -a /src /dst/data; fi"
+	}
 	if out, err := c.RunHelperContainer(ctx, helperImage, binds, []string{"sh", "-c", script}); err != nil {
 		return "", fmt.Errorf("helper stage %s: %w (%s)", hostOrVolSource, err, strings.TrimSpace(out))
 	}
