@@ -99,18 +99,17 @@ func NewRouter(mgr *engine.Manager) *gin.Engine {
 				return
 			}
 			reqPath := strings.TrimPrefix(c.Request.URL.Path, "/")
-			if reqPath == "" {
-				reqPath = "index.html"
-			}
-			if f, err := distFS.Open(reqPath); err == nil {
-				stat, _ := f.Stat()
-				_ = f.Close()
-				if stat != nil && !stat.IsDir() {
-					c.FileFromFS(reqPath, http.FS(distFS))
-					return
+			if reqPath != "" && reqPath != "index.html" && !strings.HasSuffix(reqPath, "/index.html") {
+				if f, err := distFS.Open(reqPath); err == nil {
+					stat, _ := f.Stat()
+					_ = f.Close()
+					if stat != nil && !stat.IsDir() {
+						c.FileFromFS(reqPath, http.FS(distFS))
+						return
+					}
 				}
 			}
-			// Fallback to index.html for SPA client routes
+			// Fallback to index.html for SPA routes and root ("/" avoids http.FileServer's /index.html 301 loop)
 			f, err := distFS.Open("index.html")
 			if err != nil {
 				c.Status(http.StatusNotFound)

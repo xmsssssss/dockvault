@@ -124,4 +124,12 @@ func TestAPIAuthStorageProjectDashboardFlow(t *testing.T) {
 	if len(dashOut.ProjectStats) != 1 {
 		t.Fatalf("expected 1 project stat, got %d", len(dashOut.ProjectStats))
 	}
+
+	// 7. Root and SPA routes must return 200 HTML without 301 redirect loop
+	for _, p := range []string{"/", "/index.html", "/login"} {
+		rec := doReq("GET", p, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d (location=%q)", p, rec.Code, rec.Header().Get("Location"))
+		}
+	}
 }
