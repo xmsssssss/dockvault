@@ -99,11 +99,13 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 	for _, u := range proj.Units {
 		switch u.UnitType {
 		case "host_path":
-			if _, err := os.Stat(m.resolveAccessibleHostPath(u.SourcePath)); err != nil {
-				res.OK = false
-				res.Errors = append(res.Errors, fmt.Sprintf("[%s] 路径不可访问 (%s): %v；如路径在宿主机上，请在 docker-compose.yml 增加 - %s:/host%s:ro 挂载", u.Name, u.SourcePath, err, u.SourcePath, u.SourcePath))
+			if _, err := os.Stat(m.resolveAccessibleHostPath(u.SourcePath)); err == nil {
+				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 宿主机路径可直接读取", u.Name))
+			} else if _, ok := m.Docker.ResolveHostPathForContainerPath(ctx, m.Cfg.TempDir); ok {
+				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 路径 (%s) 未直接挂载，备份时将自动通过 Docker Helper 只读代理读取", u.Name, u.SourcePath))
 			} else {
-				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 宿主机路径可读", u.Name))
+				res.OK = false
+				res.Errors = append(res.Errors, fmt.Sprintf("[%s] 路径不可访问 (%s): %v；请挂载到 /host 或确保 DockVault 以 ./tmp:/app/tmp 运行", u.Name, u.SourcePath, err))
 			}
 		case "docker_volume":
 			vols, err := m.Docker.ListVolumes(ctx)
@@ -116,10 +118,10 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 			for _, v := range vols {
 				if v.Name == u.SourcePath {
 					found = true
-					if _, sErr := os.Stat(v.Mountpoint); sErr != nil {
-						res.Checks = append(res.Checks, fmt.Sprintf("[%s] 卷存在 (%s)，注意宿主机卷目录可能需在容器映射后才可读", u.Name, v.Name))
+					if _, sErr := os.Stat(m.resolveAccessibleHostPath(v.Mountpoint)); sErr == nil {
+						res.Checks = append(res.Checks, fmt.Sprintf("[%s] Docker 卷可直接读取 (%s)", u.Name, v.Name))
 					} else {
-						res.Checks = append(res.Checks, fmt.Sprintf("[%s] Docker 卷可读 (%s)", u.Name, v.Name))
+						res.Checks = append(res.Checks, fmt.Sprintf("[%s] Docker 卷存在 (%s)，将自动通过 Helper 代理读取", u.Name, v.Name))
 					}
 					break
 				}
@@ -133,11 +135,24 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 			if target == "" {
 				target = u.ContainerID
 			}
-			if _, err := m.Docker.InspectContainer(ctx, target); err != nil {
+			ins, err := m.Docker.InspectContainer(ctx, target)
+			if err != nil {
 				res.OK = false
 				res.Errors = append(res.Errors, fmt.Sprintf("[%s] 未找到容器 %s: %v", u.Name, target, err))
 			} else {
-				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 容器 %s 在线/可检视", u.Name, target))
+				needHelper := 0
+				for _, mp := range ins.Mounts {
+					if mp.Type != "tmpfs" && mp.Source != "" {
+						if _, sErr := os.Stat(m.resolveAccessibleHostPath(mp.Source)); sErr != nil {
+							needHelper++
+						}
+					}
+				}
+				if needHelper > 0 {
+					res.Checks = append(res.Checks, fmt.Sprintf("[%s] 容器 %s 在线 (其中 %d 个宿主机挂载将自动通过 Docker Helper 只读代理读取)", u.Name, target, needHelper))
+				} else {
+					res.Checks = append(res.Checks, fmt.Sprintf("[%s] 容器 %s 在线且所有挂载均可直接读取", u.Name, target))
+				}
 			}
 		case "db_mysql", "db_postgres", "db_redis", "db_mongo", "db_sqlite":
 			target := u.ContainerName
@@ -324,7 +339,10 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 
 		switch u.UnitType {
 		case "host_path":
-			resolved := m.resolveAccessibleHostPath(u.SourcePath)
+			resolved, err := m.resolveOrStageSource(ctx, workDir, slug, u.SourcePath, u.SourcePath, u.SourcePath, logf)
+			if err != nil {
+				return finishWithErr(fmt.Errorf("host_path %s: %w", u.Name, err))
+			}
 			sources = append(sources, archive.SourceSpec{
 				Prefix:          unitPrefix,
 				SourcePath:      resolved,
@@ -352,7 +370,10 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 			if mountpoint == "" {
 				return finishWithErr(fmt.Errorf("docker volume %s not found", u.SourcePath))
 			}
-			resolved := m.resolveAccessibleHostPath(mountpoint)
+			resolved, err := m.resolveOrStageSource(ctx, workDir, slug, mountpoint, u.SourcePath, u.SourcePath, logf)
+			if err != nil {
+				return finishWithErr(fmt.Errorf("docker_volume %s: %w", u.Name, err))
+			}
 			sources = append(sources, archive.SourceSpec{
 				Prefix:          unitPrefix,
 				SourcePath:      resolved,
@@ -374,27 +395,34 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 			if err != nil {
 				return finishWithErr(fmt.Errorf("inspect container %s: %w", target, err))
 			}
-			var dests []string
 			for mIdx, mp := range ins.Mounts {
 				if mp.Type == "tmpfs" || mp.Source == "" {
 					continue
 				}
 				subPrefix := fmt.Sprintf("%s/mount_%02d", unitPrefix, mIdx+1)
-				resolved := m.resolveAccessibleHostPath(mp.Source)
+				stageSlug := fmt.Sprintf("%s_m%02d", slug, mIdx+1)
+				helperSource := mp.Source
+				if mp.Type == "volume" && mp.Name != "" {
+					helperSource = mp.Name
+				}
+				resolved, err := m.resolveOrStageSource(ctx, workDir, stageSlug, mp.Source, helperSource, mp.Source, logf)
+				if err != nil {
+					return finishWithErr(fmt.Errorf("container %s mount %s: %w", target, mp.Source, err))
+				}
 				sources = append(sources, archive.SourceSpec{
 					Prefix:          subPrefix,
 					SourcePath:      resolved,
 					ExcludePatterns: excludes,
 				})
-				dests = append(dests, mp.Destination)
+				manifestUnits = append(manifestUnits, ManifestUnit{
+					Name:          fmt.Sprintf("%s (%s)", u.Name, mp.Destination),
+					UnitType:      u.UnitType,
+					ArchivePrefix: subPrefix,
+					SourcePath:    mp.Source,
+					ContainerName: strings.TrimPrefix(ins.Name, "/"),
+					MountedDests:  []string{mp.Destination},
+				})
 			}
-			manifestUnits = append(manifestUnits, ManifestUnit{
-				Name:          u.Name,
-				UnitType:      u.UnitType,
-				ArchivePrefix: unitPrefix,
-				ContainerName: strings.TrimPrefix(ins.Name, "/"),
-				MountedDests:  dests,
-			})
 
 		case "db_mysql", "db_postgres", "db_redis", "db_mongo", "db_sqlite":
 			hasDBUnits = true
@@ -824,6 +852,18 @@ func (m *Manager) resolveAccessibleHostPath(p string) string {
 		return candidate
 	}
 	return p
+}
+
+// resolveOrStageSource returns a directly readable path inside DockVault when available,
+// or automatically stages an unmapped host bind/volume via a transient Alpine helper container.
+func (m *Manager) resolveOrStageSource(ctx context.Context, workDir, stageSlug, directPath, helperSource, displayPath string, logf func(string, ...any)) (string, error) {
+	resolved := m.resolveAccessibleHostPath(directPath)
+	if _, err := os.Stat(resolved); err == nil {
+		return resolved, nil
+	}
+	logf("路径 %s 未直接映射进 DockVault，自动通过临时 Helper 容器只读代理采集...", displayPath)
+	stageDir := filepath.Join(workDir, "helper_stage", stageSlug)
+	return m.Docker.StageHostPathViaHelper(ctx, m.Cfg.HelperImage, helperSource, stageDir)
 }
 
 type managedContainer struct {

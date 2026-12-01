@@ -302,9 +302,11 @@ function applyManifest(backupRow: any, man: any) {
   mappings.value = (man.units || []).map((u: any) => {
     const isDB = u.unit_type.startsWith('db_') && u.unit_type !== 'db_sqlite'
     const autoCtr = localContainers.value.find((c) => c.name === u.container_name)
+    const wantDest = u.mounted_dests?.[0]
     let autoDest = ''
     if (autoCtr?.mounts?.length > 0) {
-      autoDest = autoCtr.mounts[0].Destination
+      const matched = wantDest ? autoCtr.mounts.find((m: any) => m.Destination === wantDest) : null
+      autoDest = matched ? matched.Destination : autoCtr.mounts[0].Destination
     }
     return {
       enabled: true,

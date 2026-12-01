@@ -8,8 +8,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+var containerIDRe = regexp.MustCompile(`/docker/containers/([0-9a-f]{12,64})/`)
 
 // PutContainerArchive uploads a tar stream into a container's destination path via Docker Engine API.
 func (c *Client) PutContainerArchive(ctx context.Context, container, destPath string, tarReader io.Reader) error {
@@ -34,22 +37,48 @@ func (c *Client) PutContainerArchive(ctx context.Context, container, destPath st
 	return nil
 }
 
+func (c *Client) inspectSelfContainer(ctx context.Context) (*ContainerInspect, error) {
+	var candidates []string
+	if hostname, err := os.Hostname(); err == nil && hostname != "" {
+		candidates = append(candidates, hostname)
+	}
+	if b, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+		if m := containerIDRe.FindStringSubmatch(string(b)); len(m) == 2 {
+			candidates = append(candidates, m[1])
+		}
+	}
+	if envName := os.Getenv("DOCKVAULT_CONTAINER_NAME"); envName != "" {
+		candidates = append(candidates, envName)
+	}
+	candidates = append(candidates, "dockvault")
+
+	for _, id := range candidates {
+		if ins, err := c.InspectContainer(ctx, id); err == nil {
+			return ins, nil
+		}
+	}
+	return nil, fmt.Errorf("unable to inspect current DockVault container")
+}
+
 // ResolveHostPathForContainerPath checks if DockVault itself is running in a container and maps an internal path
 // (such as /app/tmp) back to its host bind-mount source path so helper containers can mount it.
 func (c *Client) ResolveHostPathForContainerPath(ctx context.Context, localPath string) (string, bool) {
-	hostname, err := os.Hostname()
-	if err != nil || hostname == "" {
-		return "", false
-	}
-	ins, err := c.InspectContainer(ctx, hostname)
+	ins, err := c.inspectSelfContainer(ctx)
 	if err != nil {
 		return "", false
 	}
+	return matchHostMount(ins.Mounts, localPath)
+}
+
+func matchHostMount(mounts []MountPoint, localPath string) (string, bool) {
 	cleaned := filepath.ToSlash(filepath.Clean(localPath))
-	for _, m := range ins.Mounts {
+	for _, m := range mounts {
+		if m.Source == "" {
+			continue
+		}
 		dst := filepath.ToSlash(filepath.Clean(m.Destination))
 		if cleaned == dst {
-			return m.Source, true
+			return filepath.ToSlash(filepath.Clean(m.Source)), true
 		}
 		if strings.HasPrefix(cleaned, dst+"/") {
 			rel := strings.TrimPrefix(cleaned, dst)
@@ -57,6 +86,27 @@ func (c *Client) ResolveHostPathForContainerPath(ctx context.Context, localPath 
 		}
 	}
 	return "", false
+}
+
+// StageHostPathViaHelper mounts an unmapped host directory, host file, or Docker volume read-only into an
+// ephemeral Alpine container and copies its contents into localStageDir/data for packing.
+func (c *Client) StageHostPathViaHelper(ctx context.Context, helperImage, hostOrVolSource, localStageDir string) (string, error) {
+	if err := os.MkdirAll(localStageDir, 0o755); err != nil {
+		return "", err
+	}
+	hostStageDir, ok := c.ResolveHostPathForContainerPath(ctx, localStageDir)
+	if !ok {
+		return "", fmt.Errorf("宿主机路径 %s 未直接挂载到 DockVault，且无法定位临时目录 (%s) 的宿主机映射以启动 Helper 容器", hostOrVolSource, localStageDir)
+	}
+	binds := []string{
+		hostOrVolSource + ":/src:ro",
+		hostStageDir + ":/dst",
+	}
+	script := "set -e; if [ -d /src ]; then mkdir -p /dst/data && cp -a /src/. /dst/data/; else cp -a /src /dst/data; fi"
+	if out, err := c.RunHelperContainer(ctx, helperImage, binds, []string{"sh", "-c", script}); err != nil {
+		return "", fmt.Errorf("helper stage %s: %w (%s)", hostOrVolSource, err, strings.TrimSpace(out))
+	}
+	return filepath.Join(localStageDir, "data"), nil
 }
 
 // RestoreMountViaHelper restores a prepared tar archive from stagingHostDir into a Docker volume or host bind path
