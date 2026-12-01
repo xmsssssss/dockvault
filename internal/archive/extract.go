@@ -81,6 +81,41 @@ func VerifyArchive(archivePath, compression string) (int, int64, error) {
 	return count, totalBytes, nil
 }
 
+// IndexArchive walks a compressed tar archive, returning up to 5000 entries and _meta/compose-reference.yaml if present.
+func IndexArchive(archivePath, compression string) ([]FileEntry, string, error) {
+	tr, closeFn, err := openTarReader(archivePath, compression)
+	if err != nil {
+		return nil, "", err
+	}
+	defer closeFn()
+
+	var entries []FileEntry
+	var composeYAML string
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return entries, composeYAML, err
+		}
+		name := strings.Trim(filepath.ToSlash(hdr.Name), "/")
+		if name == "_meta/compose-reference.yaml" && hdr.Typeflag == tar.TypeReg {
+			b, _ := io.ReadAll(io.LimitReader(tr, 2*1024*1024))
+			composeYAML = string(b)
+		}
+		if len(entries) < 5000 {
+			entries = append(entries, FileEntry{
+				Path:    name,
+				Size:    hdr.Size,
+				IsDir:   hdr.Typeflag == tar.TypeDir,
+				ModTime: hdr.ModTime.Unix(),
+			})
+		}
+	}
+	return entries, composeYAML, nil
+}
+
 // ExtractSingleFile streams a single archived file matching targetPath into dst.
 func ExtractSingleFile(archivePath, compression, targetPath string, dst io.Writer) (int64, error) {
 	tr, closeFn, err := openTarReader(archivePath, compression)

@@ -76,13 +76,14 @@
 
 <script setup lang="ts">
 import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { NButton, NSpace, NTag, useMessage } from 'naive-ui'
+import { NButton, NSpace, NTag, useDialog, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import * as echarts from 'echarts'
-import { api, formatBytes, formatDuration, formatTime } from '../api/client'
+import { api, formatBytes, formatDuration, formatTime, getToken } from '../api/client'
 import LogTerminalModal from '../components/LogTerminalModal.vue'
 
 const msg = useMessage()
+const dialog = useDialog()
 const chartRef = ref<HTMLElement | null>(null)
 let chartInst: echarts.ECharts | null = null
 
@@ -161,9 +162,9 @@ const recordColumns: DataTableColumns<any> = [
   {
     title: '操作',
     key: 'actions',
-    width: 170,
+    width: 260,
     render: (r) =>
-      h(NSpace, { size: 6 }, () => [
+      h(NSpace, { size: 4 }, () => [
         h(
           NButton,
           {
@@ -177,7 +178,7 @@ const recordColumns: DataTableColumns<any> = [
           },
           () => '日志'
         ),
-        r.status === 'success' && r.remote_path
+        r.status === 'success' && r.remote_path && !r.pruned
           ? h(
               NButton,
               {
@@ -186,12 +187,55 @@ const recordColumns: DataTableColumns<any> = [
                 secondary: true,
                 onClick: () => verifyRecord(r.id)
               },
-              () => (r.verified ? '已校验 ✓' : '校验完整性')
+              () => (r.verified ? '已校验 ✓' : '校验')
             )
-          : null
+          : null,
+        r.status === 'success' && (r.remote_path || r.local_path) && !r.pruned
+          ? h(
+              NButton,
+              {
+                size: 'tiny',
+                secondary: true,
+                onClick: () => downloadRecord(r.id)
+              },
+              () => '下载'
+            )
+          : null,
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            type: 'error',
+            text: true,
+            onClick: () => removeRecord(r)
+          },
+          () => '删除'
+        )
       ])
   }
 ]
+
+function downloadRecord(id: number) {
+  window.open(`/api/records/${id}/download?token=${encodeURIComponent(getToken())}`, '_blank')
+}
+
+function removeRecord(r: any) {
+  dialog.warning({
+    title: '删除备份记录',
+    content: `确定删除 #${r.id} (${r.project_name}) 记录及远程归档吗？`,
+    positiveText: '删除记录及远程文件',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await api(`/api/records/${r.id}?delete_remote=1`, { method: 'DELETE' })
+        msg.success('已删除')
+        loadData()
+      } catch (e: any) {
+        msg.error(e.message)
+      }
+    }
+  })
+}
 
 async function verifyRecord(id: number) {
   try {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -114,6 +115,31 @@ type Manager struct {
 	semMu        sync.Mutex
 	sem          chan struct{}
 	projectLocks sync.Map // uint -> *sync.Mutex
+	activeTasks  sync.Map // string -> context.CancelFunc
+}
+
+// RegisterTaskCancel stores a cancel function for an active running task.
+func (m *Manager) RegisterTaskCancel(taskKey string, cancel context.CancelFunc) {
+	m.activeTasks.Store(taskKey, cancel)
+}
+
+// UnregisterTaskCancel removes a finished task's cancel function.
+func (m *Manager) UnregisterTaskCancel(taskKey string) {
+	m.activeTasks.Delete(taskKey)
+}
+
+// CancelTask cancels an active backup or restore task by its taskKey.
+func (m *Manager) CancelTask(taskKey string) bool {
+	v, ok := m.activeTasks.Load(taskKey)
+	if !ok {
+		return false
+	}
+	if cancel, ok := v.(context.CancelFunc); ok {
+		m.Logs.Append(taskKey, "WARN: 收到手动终止信号，正在停止任务并恢复容器状态...")
+		cancel()
+		return true
+	}
+	return false
 }
 
 // NewManager constructs the core Engine Manager.
@@ -214,8 +240,9 @@ func (m *Manager) GetSettings() GlobalSettings {
 		s.UploadRetries = 3
 	}
 	// Decrypt secrets stored encrypted with prefix "enc:"
-	s.Notify.TelegramBotToken = m.maybeDecrypt(s.Notify.TelegramBotToken)
-	s.Notify.SMTPPass = m.maybeDecrypt(s.Notify.SMTPPass)
+	for _, ptr := range s.Notify.SecretPtrs() {
+		*ptr = m.maybeDecrypt(*ptr)
+	}
 	return s
 }
 
@@ -226,14 +253,11 @@ func (m *Manager) SaveSettings(s GlobalSettings) error {
 	if toStore.ServerID == "" {
 		toStore.ServerID = "server-01"
 	}
-	if toStore.Notify.TelegramBotToken != "" && !strings.HasPrefix(toStore.Notify.TelegramBotToken, "enc:") {
-		if enc, err := crypto.EncryptString(m.Cfg.MasterKey, toStore.Notify.TelegramBotToken); err == nil {
-			toStore.Notify.TelegramBotToken = "enc:" + enc
-		}
-	}
-	if toStore.Notify.SMTPPass != "" && !strings.HasPrefix(toStore.Notify.SMTPPass, "enc:") {
-		if enc, err := crypto.EncryptString(m.Cfg.MasterKey, toStore.Notify.SMTPPass); err == nil {
-			toStore.Notify.SMTPPass = "enc:" + enc
+	for _, ptr := range toStore.Notify.SecretPtrs() {
+		if *ptr != "" && !strings.HasPrefix(*ptr, "enc:") {
+			if enc, err := crypto.EncryptString(m.Cfg.MasterKey, *ptr); err == nil {
+				*ptr = "enc:" + enc
+			}
 		}
 	}
 

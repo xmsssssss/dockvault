@@ -387,6 +387,48 @@ func (s *Server) VerifyRecord(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "entry_count": count, "total_bytes": totalBytes})
 }
 
+func (s *Server) DownloadRecord(c *gin.Context) {
+	rid, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid record id"})
+		return
+	}
+	localPath, filename, cleanup, err := s.Mgr.PrepareRecordDownload(c.Request.Context(), uint(rid))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	defer cleanup()
+	s.recordAudit(c, "download_record", filename, fmt.Sprintf("record_id=%d", rid))
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.File(localPath)
+}
+
+func (s *Server) DeleteRecord(c *gin.Context) {
+	rid, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid record id"})
+		return
+	}
+	deleteRemote := c.Query("delete_remote") == "1" || c.Query("delete_remote") == "true"
+	if err := s.Mgr.DeleteBackupRecord(c.Request.Context(), uint(rid), deleteRemote); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	s.recordAudit(c, "delete_record", c.Param("id"), fmt.Sprintf("delete_remote=%v", deleteRemote))
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) CancelTask(c *gin.Context) {
+	taskKey := c.Param("taskKey")
+	if !s.Mgr.CancelTask(taskKey) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "task is not running or already finished"})
+		return
+	}
+	s.recordAudit(c, "cancel_task", taskKey, "cancelled by operator")
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
 func (s *Server) StreamTaskLogs(c *gin.Context) {
 	taskKey := c.Param("taskKey")
 	if c.Query("history") == "1" {

@@ -99,9 +99,9 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 	for _, u := range proj.Units {
 		switch u.UnitType {
 		case "host_path":
-			if _, err := os.Stat(u.SourcePath); err != nil {
+			if _, err := os.Stat(m.resolveAccessibleHostPath(u.SourcePath)); err != nil {
 				res.OK = false
-				res.Errors = append(res.Errors, fmt.Sprintf("[%s] 路径不可访问 (%s): %v", u.Name, u.SourcePath, err))
+				res.Errors = append(res.Errors, fmt.Sprintf("[%s] 路径不可访问 (%s): %v；如路径在宿主机上，请在 docker-compose.yml 增加 - %s:/host%s:ro 挂载", u.Name, u.SourcePath, err, u.SourcePath, u.SourcePath))
 			} else {
 				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 宿主机路径可读", u.Name))
 			}
@@ -193,6 +193,14 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 	}
 
 	taskKey := fmt.Sprintf("backup-%d", rec.ID)
+	runCtx, cancel := context.WithCancel(ctx)
+	m.RegisterTaskCancel(taskKey, cancel)
+	defer func() {
+		cancel()
+		m.UnregisterTaskCancel(taskKey)
+	}()
+	ctx = runCtx
+
 	var logLines []string
 	logf := func(format string, args ...any) {
 		msg := fmt.Sprintf(format, args...)
@@ -316,9 +324,10 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 
 		switch u.UnitType {
 		case "host_path":
+			resolved := m.resolveAccessibleHostPath(u.SourcePath)
 			sources = append(sources, archive.SourceSpec{
 				Prefix:          unitPrefix,
-				SourcePath:      u.SourcePath,
+				SourcePath:      resolved,
 				ExcludePatterns: excludes,
 			})
 			manifestUnits = append(manifestUnits, ManifestUnit{
@@ -658,13 +667,25 @@ func (m *Manager) RunSelfBackup(ctx context.Context, triggerType string) (*model
 
 	stageDir := filepath.Join(workDir, "self")
 	_ = os.MkdirAll(stageDir, 0o755)
-	if err := db.HotBackupSQLite(m.DB, filepath.Join(stageDir, "backup.db")); err != nil {
+	finishSelfErr := func(err error) (*models.BackupRecord, error) {
 		fin := time.Now()
 		rec.Status = "failed"
 		rec.FinishedAt = &fin
+		rec.DurationMs = fin.Sub(now).Milliseconds()
 		rec.ErrorMessage = err.Error()
 		_ = m.DB.Save(rec).Error
+		_ = notify.Send(context.Background(), settings.Notify, notify.Event{
+			Title:    "系统自身灾备失败",
+			Message:  "错误: " + err.Error(),
+			Status:   "failed",
+			Project:  "_self",
+			ServerID: settings.ServerID,
+		})
 		return rec, err
+	}
+
+	if err := db.HotBackupSQLite(m.DB, filepath.Join(stageDir, "backup.db")); err != nil {
+		return finishSelfErr(err)
 	}
 	masterKeyFile := filepath.Join(m.Cfg.DataDir, ".master.key")
 	if _, err := os.Stat(masterKeyFile); err == nil {
@@ -677,12 +698,7 @@ func (m *Manager) RunSelfBackup(ctx context.Context, triggerType string) (*model
 		{Prefix: "self", SourcePath: stageDir},
 	}, nil)
 	if err != nil {
-		fin := time.Now()
-		rec.Status = "failed"
-		rec.FinishedAt = &fin
-		rec.ErrorMessage = err.Error()
-		_ = m.DB.Save(rec).Error
-		return rec, err
+		return finishSelfErr(err)
 	}
 
 	shaHex, size, _ := crypto.SHA256File(archivePath)
@@ -691,12 +707,7 @@ func (m *Manager) RunSelfBackup(ctx context.Context, triggerType string) (*model
 		RateLimitKB: settings.UploadRateLimitKB,
 		MaxRetries:  settings.UploadRetries,
 	}); err != nil {
-		fin := time.Now()
-		rec.Status = "failed"
-		rec.FinishedAt = &fin
-		rec.ErrorMessage = err.Error()
-		_ = m.DB.Save(rec).Error
-		return rec, err
+		return finishSelfErr(err)
 	}
 
 	fin := time.Now()
@@ -711,6 +722,15 @@ func (m *Manager) RunSelfBackup(ctx context.Context, triggerType string) (*model
 		m.pruneRemoteBackups(ctx, prov, settings.ServerID, 0, settings.SelfBackupKeep, func(string, ...any) {})
 	}
 	_ = m.DB.Save(rec).Error
+	if triggerType == "manual" {
+		_ = notify.Send(context.Background(), settings.Notify, notify.Event{
+			Title:    "系统自身灾备成功",
+			Message:  fmt.Sprintf("归档大小: %s | 耗时: %dms", formatBytes(size), rec.DurationMs),
+			Status:   "success",
+			Project:  "_self",
+			ServerID: settings.ServerID,
+		})
+	}
 	return rec, nil
 }
 

@@ -53,6 +53,7 @@ func NewRouter(mgr *engine.Manager) *gin.Engine {
 
 			auth.GET("/docker/resources", s.DockerResources)
 			auth.GET("/docker/containers/:id/snapshot", s.DockerSnapshot)
+			auth.GET("/docker/fs", s.BrowseLocalFS)
 
 			auth.GET("/storages", s.ListStorages)
 			auth.POST("/storages", s.CreateStorage)
@@ -72,13 +73,20 @@ func NewRouter(mgr *engine.Manager) *gin.Engine {
 
 			auth.GET("/records", s.ListAllRecords)
 			auth.POST("/records/:id/verify", s.VerifyRecord)
+			auth.GET("/records/:id/download", s.DownloadRecord)
+			auth.DELETE("/records/:id", s.DeleteRecord)
 			auth.GET("/tasks/:taskKey/logs", s.StreamTaskLogs)
+			auth.POST("/tasks/:taskKey/cancel", s.CancelTask)
 
 			auth.GET("/restore/discover", s.RestoreDiscover)
 			auth.GET("/restore/manifest", s.RestoreManifest)
+			auth.POST("/restore/upload", s.RestoreUploadArchive)
+			auth.POST("/restore/inspect-local", s.RestoreInspectLocal)
 			auth.GET("/restore/download-file", s.RestoreDownloadFile)
 			auth.POST("/restore/execute", s.RestoreExecute)
 			auth.POST("/restore/self-import", s.RestoreSelfImport)
+			auth.GET("/restore/rollbacks", s.RestoreListRollbacks)
+			auth.DELETE("/restore/rollbacks/:name", s.RestoreDeleteRollback)
 
 			auth.GET("/settings", s.GetSettings)
 			auth.PUT("/settings", s.UpdateSettings)

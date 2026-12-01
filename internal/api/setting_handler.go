@@ -17,11 +17,10 @@ const secretKeepSentinel = "__KEEP_EXISTING__"
 func (s *Server) GetSettings(c *gin.Context) {
 	settings := s.Mgr.GetSettings()
 	masked := settings
-	if masked.Notify.TelegramBotToken != "" {
-		masked.Notify.TelegramBotToken = secretKeepSentinel
-	}
-	if masked.Notify.SMTPPass != "" {
-		masked.Notify.SMTPPass = secretKeepSentinel
+	for _, ptr := range masked.Notify.SecretPtrs() {
+		if *ptr != "" {
+			*ptr = secretKeepSentinel
+		}
 	}
 	c.JSON(http.StatusOK, masked)
 }
@@ -33,12 +32,7 @@ func (s *Server) UpdateSettings(c *gin.Context) {
 		return
 	}
 	cur := s.Mgr.GetSettings()
-	if req.Notify.TelegramBotToken == secretKeepSentinel {
-		req.Notify.TelegramBotToken = cur.Notify.TelegramBotToken
-	}
-	if req.Notify.SMTPPass == secretKeepSentinel {
-		req.Notify.SMTPPass = cur.Notify.SMTPPass
-	}
+	restoreNotifySentinels(&req.Notify, &cur.Notify)
 	if err := s.Mgr.SaveSettings(req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -54,12 +48,7 @@ func (s *Server) TestNotify(c *gin.Context) {
 		return
 	}
 	cur := s.Mgr.GetSettings()
-	if req.TelegramBotToken == secretKeepSentinel {
-		req.TelegramBotToken = cur.Notify.TelegramBotToken
-	}
-	if req.SMTPPass == secretKeepSentinel {
-		req.SMTPPass = cur.Notify.SMTPPass
-	}
+	restoreNotifySentinels(&req, &cur.Notify)
 	err := notify.Send(c.Request.Context(), req, notify.Event{
 		Title:    "DockVault 测试通知",
 		Message:  "这是一条来自服务器备份系统的通道测试消息。",
@@ -72,6 +61,16 @@ func (s *Server) TestNotify(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func restoreNotifySentinels(dst, cur *notify.Config) {
+	dPtrs := dst.SecretPtrs()
+	cPtrs := cur.SecretPtrs()
+	for i := range dPtrs {
+		if *dPtrs[i] == secretKeepSentinel {
+			*dPtrs[i] = *cPtrs[i]
+		}
+	}
 }
 
 func (s *Server) TriggerSelfBackup(c *gin.Context) {
@@ -93,8 +92,9 @@ type exportedBundle struct {
 
 func (s *Server) ExportConfig(c *gin.Context) {
 	settings := s.Mgr.GetSettings()
-	settings.Notify.TelegramBotToken = ""
-	settings.Notify.SMTPPass = ""
+	for _, ptr := range settings.Notify.SecretPtrs() {
+		*ptr = ""
+	}
 
 	var storages []models.StorageTarget
 	s.Mgr.DB.Find(&storages)

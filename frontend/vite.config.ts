@@ -6,7 +6,17 @@ export default defineConfig({
   plugins: [vue()],
   build: {
     outDir: path.resolve(__dirname, '../internal/api/web/dist'),
-    emptyOutDir: true
+    emptyOutDir: true,
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/echarts')) return 'vendor-echarts'
+          if (id.includes('node_modules/naive-ui')) return 'vendor-naive'
+          if (id.includes('node_modules')) return 'vendor-core'
+        }
+      }
+    }
   },
   server: {
     port: 5173,

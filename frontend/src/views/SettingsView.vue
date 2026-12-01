@@ -51,33 +51,53 @@
         <n-divider title-placement="left">消息通知渠道</n-divider>
         <n-grid :cols="2" :x-gap="16">
           <n-gi>
-            <n-form-item label="Webhook URL">
-              <n-input v-model:value="settings.notify.webhook_url" placeholder="https://..." />
+            <n-form-item label="企业微信群机器人">
+              <n-input
+                v-model:value="settings.notify.wecom_webhook"
+                type="password"
+                show-password-on="click"
+                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+              />
             </n-form-item>
           </n-gi>
           <n-gi>
-            <n-form-item label="Bark 推送 URL">
-              <n-input v-model:value="settings.notify.bark_url" placeholder="https://api.day.app/your_key" />
+            <n-form-item label="通用 Webhook URL">
+              <n-input v-model:value="settings.notify.webhook_url" type="password" show-password-on="click" placeholder="https://..." />
             </n-form-item>
           </n-gi>
           <n-gi>
             <n-form-item label="钉钉机器人 Webhook">
-              <n-input v-model:value="settings.notify.dingtalk_webhook" />
+              <n-input v-model:value="settings.notify.dingtalk_webhook" type="password" show-password-on="click" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+            </n-form-item>
+          </n-gi>
+          <n-gi>
+            <n-form-item label="钉钉加签密钥 (可选)">
+              <n-input v-model:value="settings.notify.dingtalk_secret" type="password" show-password-on="click" placeholder="SEC..." />
             </n-form-item>
           </n-gi>
           <n-gi>
             <n-form-item label="飞书机器人 Webhook">
-              <n-input v-model:value="settings.notify.feishu_webhook" />
+              <n-input v-model:value="settings.notify.feishu_webhook" type="password" show-password-on="click" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
             </n-form-item>
           </n-gi>
           <n-gi>
-            <n-form-item label="Telegram Bot Token">
-              <n-input v-model:value="settings.notify.telegram_bot_token" type="password" show-password-on="click" />
+            <n-form-item label="飞书签名校验密钥 (可选)">
+              <n-input v-model:value="settings.notify.feishu_secret" type="password" show-password-on="click" placeholder="留空表示不开启签名" />
+            </n-form-item>
+          </n-gi>
+          <n-gi>
+            <n-form-item label="Bark 推送 URL">
+              <n-input v-model:value="settings.notify.bark_url" type="password" show-password-on="click" placeholder="https://api.day.app/your_key" />
             </n-form-item>
           </n-gi>
           <n-gi>
             <n-form-item label="Telegram Chat ID">
               <n-input v-model:value="settings.notify.telegram_chat_id" />
+            </n-form-item>
+          </n-gi>
+          <n-gi>
+            <n-form-item label="Telegram Bot Token">
+              <n-input v-model:value="settings.notify.telegram_bot_token" type="password" show-password-on="click" />
             </n-form-item>
           </n-gi>
           <n-gi>
@@ -88,12 +108,12 @@
               </n-space>
             </n-form-item>
           </n-gi>
-          <n-gi>
-            <n-form-item label="SMTP 账号 / 收件人">
+          <n-gi :span="2">
+            <n-form-item label="SMTP 账号 / 授权码 / 收件人">
               <n-space>
-                <n-input v-model:value="settings.notify.smtp_user" placeholder="发件账号" style="width: 130px;" />
-                <n-input v-model:value="settings.notify.smtp_pass" type="password" placeholder="授权码" style="width: 110px;" />
-                <n-input v-model:value="settings.notify.smtp_to" placeholder="收件邮箱" style="width: 140px;" />
+                <n-input v-model:value="settings.notify.smtp_user" placeholder="发件账号" style="width: 170px;" />
+                <n-input v-model:value="settings.notify.smtp_pass" type="password" show-password-on="click" placeholder="授权码" style="width: 150px;" />
+                <n-input v-model:value="settings.notify.smtp_to" placeholder="收件邮箱" style="width: 210px;" />
               </n-space>
             </n-form-item>
           </n-gi>
@@ -134,12 +154,17 @@
             <template v-if="!me.totp_enabled">
               <n-button size="small" @click="setupTotp">生成 2FA 密钥</n-button>
               <div v-if="totp.secret">
-                <n-alert type="info" size="small">
-                  请在 Authenticator App 中添加密钥：<strong>{{ totp.secret }}</strong>
-                </n-alert>
-                <n-space style="margin-top: 8px;">
-                  <n-input v-model:value="totp.code" placeholder="输入6位验证码" size="small" style="width: 140px;" />
-                  <n-button type="primary" size="small" @click="enableTotp">验证并启用</n-button>
+                <n-space align="center" style="margin-top: 8px;">
+                  <n-qr-code v-if="totp.otpauthUrl" :value="totp.otpauthUrl" :size="136" />
+                  <n-space vertical size="small">
+                    <n-alert type="info" size="small">
+                      扫码或在 Authenticator 中添加密钥：<strong>{{ totp.secret }}</strong>
+                    </n-alert>
+                    <n-space>
+                      <n-input v-model:value="totp.code" placeholder="输入6位验证码" size="small" style="width: 140px;" />
+                      <n-button type="primary" size="small" @click="enableTotp">验证并启用</n-button>
+                    </n-space>
+                  </n-space>
                 </n-space>
               </div>
             </template>
@@ -184,11 +209,14 @@ const settings = reactive<any>({
   upload_rate_limit_kb: 0,
   upload_retries: 3,
   notify: {
+    wecom_webhook: '',
     webhook_url: '',
     telegram_bot_token: '',
     telegram_chat_id: '',
     dingtalk_webhook: '',
+    dingtalk_secret: '',
     feishu_webhook: '',
+    feishu_secret: '',
     bark_url: '',
     smtp_host: '',
     smtp_port: 587,
@@ -199,7 +227,7 @@ const settings = reactive<any>({
 })
 
 const pwd = reactive({ old_password: '', new_password: '' })
-const totp = reactive({ secret: '', code: '', disablePassword: '' })
+const totp = reactive({ secret: '', otpauthUrl: '', code: '', disablePassword: '' })
 
 const storageOptions = computed(() => storages.value.map((s) => ({ label: s.name, value: s.id })))
 
@@ -289,8 +317,9 @@ async function changePassword() {
 }
 
 async function setupTotp() {
-  const res = await api<{ secret: string }>('/api/auth/totp/setup', { method: 'POST' })
+  const res = await api<{ secret: string; otpauth_url: string }>('/api/auth/totp/setup', { method: 'POST' })
   totp.secret = res.secret
+  totp.otpauthUrl = res.otpauth_url
 }
 
 async function enableTotp() {
@@ -298,6 +327,7 @@ async function enableTotp() {
     await api('/api/auth/totp/enable', { method: 'POST', body: JSON.stringify({ code: totp.code }) })
     msg.success('两步验证已开启')
     totp.secret = ''
+    totp.otpauthUrl = ''
     totp.code = ''
     loadAll()
   } catch (e: any) {

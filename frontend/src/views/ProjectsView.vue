@@ -8,7 +8,7 @@
     </n-card>
 
     <!-- Project Editor Modal -->
-    <n-modal v-model:show="showEditor" preset="card" :title="form.id ? '编辑备份项目' : '新建备份项目'" style="width: 900px; max-width: 96vw;">
+    <n-modal v-model:show="showEditor" preset="card" :title="form.id ? '编辑备份项目' : '新建备份项目'" style="width: 920px; max-width: 96vw;">
       <n-tabs type="line" animated>
         <n-tab-pane name="basic" tab="基础与保留策略">
           <n-form label-placement="left" label-width="145">
@@ -95,10 +95,10 @@
               </n-gi>
             </n-grid>
             <n-form-item label="前置钩子 (Pre-Hook)">
-              <n-input v-model:value="form.pre_hook_cmd" placeholder="可选，备份前在宿主机/容器执行的命令" />
+              <n-input v-model:value="form.pre_hook_cmd" placeholder="可选，在 DockVault 容器内执行的 sh 命令" />
             </n-form-item>
             <n-form-item label="后置钩子 (Post-Hook)">
-              <n-input v-model:value="form.post_hook_cmd" placeholder="可选，备份完成后执行的命令" />
+              <n-input v-model:value="form.post_hook_cmd" placeholder="可选，打包完成后在 DockVault 容器内执行的 sh 命令" />
             </n-form-item>
           </n-form>
         </n-tab-pane>
@@ -136,7 +136,14 @@
                   <n-input v-model:value="u.container_name" size="small" placeholder="目标容器名 (如 mysql-db)" />
                 </n-gi>
                 <n-gi v-if="u.unit_type === 'host_path' || u.unit_type === 'docker_volume' || u.unit_type === 'db_sqlite'" :span="2">
-                  <n-input v-model:value="u.source_path" size="small" :placeholder="u.unit_type === 'docker_volume' ? 'Docker Volume 名称' : '路径 (如 /opt/app/data)'" />
+                  <n-input-group>
+                    <n-input
+                      v-model:value="u.source_path"
+                      size="small"
+                      :placeholder="u.unit_type === 'docker_volume' ? 'Docker Volume 名称' : '路径 (如 /host/opt/app/data)'"
+                    />
+                    <n-button v-if="u.unit_type === 'host_path'" size="small" @click="openFsBrowser(idx)">浏览目录</n-button>
+                  </n-input-group>
                 </n-gi>
                 <n-gi v-if="isDBUnit(u.unit_type)">
                   <n-input v-model:value="u.db_name" size="small" placeholder="库名 (留空或 * 导出全部)" />
@@ -146,6 +153,15 @@
                 </n-gi>
                 <n-gi v-if="isDBUnit(u.unit_type) && u.unit_type !== 'db_sqlite'">
                   <n-input v-model:value="u.db_pass" size="small" type="password" show-password-on="click" :placeholder="u.has_db_pass ? '留空保持原密码' : '数据库密码'" />
+                </n-gi>
+                <n-gi v-if="isDBUnit(u.unit_type) && u.unit_type !== 'db_sqlite'">
+                  <n-input v-model:value="u.db_host" size="small" placeholder="数据库 Host (默认容器内 localhost)" />
+                </n-gi>
+                <n-gi v-if="isDBUnit(u.unit_type) && u.unit_type !== 'db_sqlite'">
+                  <n-input-number v-model:value="u.db_port" size="small" :min="0" placeholder="端口 (0=默认)" style="width: 100%;" />
+                </n-gi>
+                <n-gi v-if="isDBUnit(u.unit_type) && u.unit_type !== 'db_sqlite'">
+                  <n-input v-model:value="u.db_extra_args" size="small" placeholder="额外参数 (如 --single-transaction)" />
                 </n-gi>
                 <n-gi :span="3" v-if="!isDBUnit(u.unit_type)">
                   <n-input
@@ -171,10 +187,18 @@
     </n-modal>
 
     <!-- Docker Discovery Modal -->
-    <n-modal v-model:show="discover.show" preset="card" title="从宿主机 Docker 自动发现容器与持久化卷" style="width: 780px; max-width: 95vw;">
+    <n-modal v-model:show="discover.show" preset="card" title="从宿主机 Docker 自动发现容器与持久化卷" style="width: 840px; max-width: 95vw;">
       <n-alert v-if="!discover.dockerOk" type="warning" style="margin-bottom: 12px;">
         未能连接到 Docker Daemon ({{ discover.error || '请检查是否挂载 /var/run/docker.sock' }})
       </n-alert>
+      <div v-if="composeStacks.length > 0" style="margin-bottom: 12px;">
+        <n-space align="center" wrap>
+          <span style="font-size: 12px; color: #64748b;">Compose 栈一键整组导入：</span>
+          <n-button v-for="stack in composeStacks" :key="stack.name" size="tiny" type="primary" dashed @click="importComposeStack(stack.name)">
+            + {{ stack.name }} ({{ stack.count }} 个容器)
+          </n-button>
+        </n-space>
+      </div>
       <n-tabs type="segment" size="small">
         <n-tab-pane name="containers" :tab="`容器列表 (${discover.containers.length})`">
           <n-data-table :columns="discoverContainerCols" :data="discover.containers" size="small" max-height="360" />
@@ -183,6 +207,29 @@
           <n-data-table :columns="discoverVolumeCols" :data="discover.volumes" size="small" max-height="360" />
         </n-tab-pane>
       </n-tabs>
+    </n-modal>
+
+    <!-- Host/Container Directory Browser Modal -->
+    <n-modal v-model:show="fsBrowser.show" preset="card" :title="`选择目录 - ${fsBrowser.path}`" style="width: 640px; max-width: 95vw;">
+      <n-space style="margin-bottom: 10px;" wrap>
+        <n-button size="tiny" @click="loadFsPath(fsBrowser.parent)">返回上级</n-button>
+        <n-button v-for="root in fsBrowser.quickRoots" :key="root" size="tiny" secondary @click="loadFsPath(root)">{{ root }}</n-button>
+        <n-button size="tiny" type="primary" @click="pickCurrentFsPath">选用当前目录</n-button>
+      </n-space>
+      <n-list bordered size="small" style="max-height: 320px; overflow-y: auto;">
+        <n-list-item v-for="entry in fsBrowser.entries" :key="entry.path">
+          <n-space justify="space-between" align="center" style="width: 100%;">
+            <n-button v-if="entry.is_dir" text type="primary" @click="loadFsPath(entry.path)">📁 {{ entry.name }}</n-button>
+            <span v-else style="color: #64748b;">📄 {{ entry.name }}</span>
+            <n-button v-if="entry.is_dir" size="tiny" secondary @click="pickFsPath(entry.path)">选择</n-button>
+          </n-space>
+        </n-list-item>
+      </n-list>
+    </n-modal>
+
+    <!-- Project Backup History Modal -->
+    <n-modal v-model:show="historyModal.show" preset="card" :title="`备份历史记录 - ${historyModal.projectName}`" style="width: 880px; max-width: 96vw;">
+      <n-data-table :columns="historyCols" :data="historyModal.records" size="small" max-height="400" />
     </n-modal>
 
     <!-- Preflight Result Modal -->
@@ -194,26 +241,36 @@
       </n-list>
     </n-modal>
 
-    <LogTerminalModal v-model:show="logModal.show" :task-key="logModal.taskKey" :title="logModal.title" />
+    <LogTerminalModal v-model:show="logModal.show" :task-key="logModal.taskKey" :title="logModal.title" :initial-text="logModal.initialText" />
   </n-space>
 </template>
 
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from 'vue'
-import { NButton, NSpace, NTag, useMessage } from 'naive-ui'
+import { NButton, NSpace, NTag, NTooltip, useDialog, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
-import { api, formatTime } from '../api/client'
+import { api, formatBytes, formatDuration, formatTime, getToken } from '../api/client'
 import LogTerminalModal from '../components/LogTerminalModal.vue'
 
 const msg = useMessage()
+const dialog = useDialog()
 const projects = ref<any[]>([])
 const storages = ref<any[]>([])
 const showEditor = ref(false)
 const saving = ref(false)
 
-const logModal = reactive({ show: false, taskKey: '', title: '' })
+const logModal = reactive({ show: false, taskKey: '', title: '', initialText: '' })
 const preflight = reactive({ show: false, ok: true, checks: [] as string[], errors: [] as string[] })
 const discover = reactive({ show: false, dockerOk: true, error: '', containers: [] as any[], volumes: [] as any[] })
+const fsBrowser = reactive({
+  show: false,
+  targetUnitIdx: -1,
+  path: '/host',
+  parent: '/',
+  quickRoots: [] as string[],
+  entries: [] as any[]
+})
+const historyModal = reactive({ show: false, projectId: 0, projectName: '', records: [] as any[] })
 
 const cronPresets = [
   { label: '每天凌晨 03:00 (0 3 * * *)', key: '0 3 * * *' },
@@ -247,6 +304,13 @@ const unitTypeOptions = [
 ]
 
 const storageOptions = computed(() => storages.value.map((s) => ({ label: `${s.name} (${s.type})`, value: s.id })))
+const composeStacks = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const c of discover.containers) {
+    if (c.compose_project) counts[c.compose_project] = (counts[c.compose_project] || 0) + 1
+  }
+  return Object.entries(counts).map(([name, count]) => ({ name, count }))
+})
 
 const form = reactive<any>({
   id: 0,
@@ -280,11 +344,11 @@ const columns: DataTableColumns<any> = [
   },
   { title: 'Cron', key: 'cron_expr', width: 110 },
   { title: '存储目标', key: 'storage_name', width: 130 },
-  { title: '保留策略', key: 'retention_count', width: 110, render: (r) => (r.retention_count > 0 ? `最新 ${r.retention_count} 份` : '永久保留') },
+  { title: '保留策略', key: 'retention_count', width: 105, render: (r) => (r.retention_count > 0 ? `最新 ${r.retention_count} 份` : '永久保留') },
   {
     title: '最近状态',
     key: 'last_status',
-    width: 100,
+    width: 95,
     render: (r) => {
       if (!r.last_status) return '-'
       const t = r.last_status === 'success' ? 'success' : r.last_status === 'failed' ? 'error' : 'info'
@@ -295,22 +359,101 @@ const columns: DataTableColumns<any> = [
   {
     title: '操作',
     key: 'actions',
-    width: 280,
+    width: 330,
     render: (r) =>
-      h(NSpace, { size: 6 }, () => [
+      h(NSpace, { size: 5 }, () => [
         h(NButton, { size: 'tiny', type: 'primary', onClick: () => runNow(r) }, () => '立即备份'),
         h(NButton, { size: 'tiny', secondary: true, onClick: () => runPreflight(r.id) }, () => '预检'),
+        h(NButton, { size: 'tiny', secondary: true, onClick: () => openHistory(r) }, () => '历史'),
         h(NButton, { size: 'tiny', onClick: () => openEditor(r) }, () => '编辑'),
         h(NButton, { size: 'tiny', type: 'error', secondary: true, onClick: () => deleteProject(r.id) }, () => '删除')
       ])
   }
 ]
 
+const historyCols: DataTableColumns<any> = [
+  { title: 'ID', key: 'id', width: 60 },
+  {
+    title: '状态',
+    key: 'status',
+    width: 85,
+    render: (r) => {
+      const m: Record<string, any> = { success: 'success', failed: 'error', running: 'warning', skipped: 'default' }
+      return h(NTag, { type: m[r.status] || 'default', size: 'tiny' }, () => (r.pruned ? `${r.status}(已轮替)` : r.status))
+    }
+  },
+  { title: '原始 / 归档', key: 'archive_size', render: (r) => `${formatBytes(r.original_size)} / ${formatBytes(r.archive_size)}` },
+  { title: '耗时', key: 'duration_ms', width: 80, render: (r) => formatDuration(r.duration_ms) },
+  { title: '开始时间', key: 'started_at', width: 165, render: (r) => formatTime(r.started_at) },
+  {
+    title: '操作',
+    key: 'act',
+    width: 220,
+    render: (r) =>
+      h(NSpace, { size: 4 }, () => [
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            onClick: () => {
+              logModal.taskKey = r.status === 'running' ? `backup-${r.id}` : ''
+              logModal.title = `日志 - ${historyModal.projectName} (#${r.id})`
+              logModal.initialText = r.log_summary || r.error_message || ''
+              logModal.show = true
+            }
+          },
+          () => '日志'
+        ),
+        r.status === 'success' && !r.pruned
+          ? h(
+              NButton,
+              {
+                size: 'tiny',
+                type: 'primary',
+                secondary: true,
+                onClick: () => window.open(`/api/records/${r.id}/download?token=${encodeURIComponent(getToken())}`, '_blank')
+              },
+              () => '下载'
+            )
+          : null,
+        r.status === 'success' && !r.pruned
+          ? h(
+              NButton,
+              {
+                size: 'tiny',
+                type: r.verified ? 'success' : 'default',
+                onClick: () => verifyHistoryRecord(r.id)
+              },
+              () => (r.verified ? '已校验' : '校验')
+            )
+          : null,
+        h(NButton, { size: 'tiny', type: 'error', text: true, onClick: () => deleteHistoryRecord(r) }, () => '删除')
+      ])
+  }
+]
+
 const discoverContainerCols: DataTableColumns<any> = [
-  { title: '容器名', key: 'name' },
+  {
+    title: '容器名',
+    key: 'name',
+    render: (r) => {
+      if (!r.unmapped_mounts || r.unmapped_mounts.length === 0) return r.name
+      return h(NSpace, { size: 4, align: 'center' }, () => [
+        r.name,
+        h(
+          NTooltip,
+          {},
+          {
+            trigger: () => h(NTag, { type: 'warning', size: 'tiny' }, () => '未映射挂载'),
+            default: () => `以下宿主机路径未映射进 DockVault 容器：${r.unmapped_mounts.join(', ')}`
+          }
+        )
+      ])
+    }
+  },
   { title: 'Compose 栈', key: 'compose_project', render: (r) => r.compose_project || '-' },
   { title: '镜像', key: 'image', ellipsis: { tooltip: true } },
-  { title: '识别类型', key: 'detected_db_type', width: 110, render: (r) => (r.detected_db_type ? h(NTag, { type: 'info', size: 'tiny' }, () => r.detected_db_type) : '应用容器') },
+  { title: '识别类型', key: 'detected_db_type', width: 105, render: (r) => (r.detected_db_type ? h(NTag, { type: 'info', size: 'tiny' }, () => r.detected_db_type) : '应用容器') },
   {
     title: '导入',
     key: 'add',
@@ -319,24 +462,11 @@ const discoverContainerCols: DataTableColumns<any> = [
       h(NSpace, { size: 4 }, () => [
         h(
           NButton,
-          {
-            size: 'tiny',
-            type: 'primary',
-            secondary: true,
-            onClick: () => importContainer(r, false)
-          },
+          { size: 'tiny', type: 'primary', secondary: true, onClick: () => importContainer(r, false) },
           () => '导入挂载'
         ),
         r.detected_db_type
-          ? h(
-              NButton,
-              {
-                size: 'tiny',
-                type: 'info',
-                onClick: () => importContainer(r, true)
-              },
-              () => '导入DB热备'
-            )
+          ? h(NButton, { size: 'tiny', type: 'info', onClick: () => importContainer(r, true) }, () => '导入DB热备')
           : null
       ])
   }
@@ -379,6 +509,7 @@ function importContainer(ctr: any, asDB: boolean) {
       container_name: ctr.name,
       container_id: ctr.id,
       db_user: ctr.detected_db_type === 'db_postgres' ? 'postgres' : 'root',
+      db_port: 0,
       stop_order: form.units.length + 1
     })
     msg.success(`已添加数据库热备单元: ${ctr.name}`)
@@ -388,10 +519,22 @@ function importContainer(ctr: any, asDB: boolean) {
       unit_type: 'container_mounts',
       container_name: ctr.name,
       container_id: ctr.id,
+      db_port: 0,
       stop_order: form.units.length + 1
     })
     msg.success(`已添加容器挂载单元: ${ctr.name}`)
   }
+}
+
+function importComposeStack(stackName: string) {
+  const members = discover.containers.filter((c) => c.compose_project === stackName)
+  // Add app containers first (lower stop_order stops apps before DBs), DB hot dumps alongside
+  const apps = members.filter((c) => !c.detected_db_type)
+  const dbs = members.filter((c) => c.detected_db_type)
+  for (const a of apps) importContainer(a, false)
+  for (const d of dbs) importContainer(d, true)
+  if (!form.name) form.name = stackName
+  msg.success(`已整组导入 Compose 栈 ${stackName} (${members.length} 个容器)`)
 }
 
 async function openDiscoverModal() {
@@ -408,6 +551,72 @@ async function openDiscoverModal() {
   }
 }
 
+async function openFsBrowser(unitIdx: number) {
+  fsBrowser.targetUnitIdx = unitIdx
+  const initial = form.units[unitIdx]?.source_path || ''
+  fsBrowser.show = true
+  await loadFsPath(initial)
+}
+
+async function loadFsPath(target: string) {
+  try {
+    const res = await api<any>(`/api/docker/fs?path=${encodeURIComponent(target || '')}`)
+    fsBrowser.path = res.path
+    fsBrowser.parent = res.parent
+    fsBrowser.quickRoots = res.quick_roots || []
+    fsBrowser.entries = res.entries || []
+  } catch (e: any) {
+    if (target) {
+      await loadFsPath('')
+    } else {
+      msg.error(e.message)
+    }
+  }
+}
+
+function pickFsPath(p: string) {
+  if (fsBrowser.targetUnitIdx >= 0 && form.units[fsBrowser.targetUnitIdx]) {
+    form.units[fsBrowser.targetUnitIdx].source_path = p
+  }
+  fsBrowser.show = false
+}
+
+function pickCurrentFsPath() {
+  pickFsPath(fsBrowser.path)
+}
+
+async function openHistory(p: any) {
+  historyModal.projectId = p.id
+  historyModal.projectName = p.name
+  historyModal.records = await api<any[]>(`/api/projects/${p.id}/records`)
+  historyModal.show = true
+}
+
+async function verifyHistoryRecord(id: number) {
+  try {
+    msg.loading('正在校验完整性...')
+    const res = await api<any>(`/api/records/${id}/verify`, { method: 'POST', body: JSON.stringify({}) })
+    msg.success(`校验通过 (${res.entry_count} 条目)`)
+    historyModal.records = await api<any[]>(`/api/projects/${historyModal.projectId}/records`)
+  } catch (e: any) {
+    msg.error(e.message)
+  }
+}
+
+function deleteHistoryRecord(r: any) {
+  dialog.warning({
+    title: '删除备份',
+    content: `确认删除 #${r.id} 及其远程归档文件吗？`,
+    positiveText: '确认删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      await api(`/api/records/${r.id}?delete_remote=1`, { method: 'DELETE' })
+      msg.success('已删除')
+      historyModal.records = await api<any[]>(`/api/projects/${historyModal.projectId}/records`)
+    }
+  })
+}
+
 function addEmptyUnit(type: string) {
   form.units.push({
     name: '',
@@ -418,6 +627,9 @@ function addEmptyUnit(type: string) {
     db_name: '',
     db_user: type === 'db_postgres' ? 'postgres' : 'root',
     db_pass: '',
+    db_host: '',
+    db_port: 0,
+    db_extra_args: '',
     stop_order: form.units.length + 1
   })
 }
@@ -481,6 +693,7 @@ async function saveProject() {
 async function runNow(p: any) {
   try {
     const res = await api<{ task_key: string }>(`/api/projects/${p.id}/run`, { method: 'POST' })
+    logModal.initialText = ''
     logModal.taskKey = res.task_key
     logModal.title = `实时备份日志 - ${p.name}`
     logModal.show = true
