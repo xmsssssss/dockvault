@@ -149,10 +149,10 @@
                   <n-input v-model:value="u.db_name" size="small" placeholder="库名 (留空或 * 导出全部)" />
                 </n-gi>
                 <n-gi v-if="isDBUnit(u.unit_type) && u.unit_type !== 'db_sqlite'">
-                  <n-input v-model:value="u.db_user" size="small" placeholder="数据库用户名 (如 root/postgres)" />
+                  <n-input v-model:value="u.db_user" size="small" placeholder="数据库用户名 (留空自动读取容器环境变量)" />
                 </n-gi>
                 <n-gi v-if="isDBUnit(u.unit_type) && u.unit_type !== 'db_sqlite'">
-                  <n-input v-model:value="u.db_pass" size="small" type="password" show-password-on="click" :placeholder="u.has_db_pass ? '留空保持原密码' : '数据库密码'" />
+                  <n-input v-model:value="u.db_pass" size="small" type="password" show-password-on="click" :placeholder="u.has_db_pass ? '留空保持原密码' : '密码 (留空尝试从容器环境变量读取)'" />
                 </n-gi>
                 <n-gi v-if="isDBUnit(u.unit_type) && u.unit_type !== 'db_sqlite'">
                   <n-input v-model:value="u.db_host" size="small" placeholder="数据库 Host (默认容器内 localhost)" />
@@ -508,7 +508,7 @@ function importContainer(ctr: any, asDB: boolean) {
       unit_type: ctr.detected_db_type,
       container_name: ctr.name,
       container_id: ctr.id,
-      db_user: ctr.detected_db_type === 'db_postgres' ? 'postgres' : 'root',
+      db_user: ctr.detected_db_user || '',
       db_port: 0,
       stop_order: form.units.length + 1
     })
@@ -625,7 +625,7 @@ function addEmptyUnit(type: string) {
     container_name: '',
     exclude_patterns: '',
     db_name: '',
-    db_user: type === 'db_postgres' ? 'postgres' : 'root',
+    db_user: '',
     db_pass: '',
     db_host: '',
     db_port: 0,

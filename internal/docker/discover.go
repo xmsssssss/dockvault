@@ -19,6 +19,8 @@ type DiscoveredContainer struct {
 	ComposeProject string       `json:"compose_project"`
 	ComposeService string       `json:"compose_service"`
 	DetectedDBType string       `json:"detected_db_type"` // "" | db_mysql | db_postgres | db_redis | db_mongo
+	DetectedDBUser string       `json:"detected_db_user,omitempty"`
+	DetectedDBName string       `json:"detected_db_name,omitempty"`
 	Mounts         []MountPoint `json:"mounts"`
 }
 
@@ -55,6 +57,28 @@ func (c *Client) DiscoverResources(ctx context.Context) ([]DiscoveredContainer, 
 		if len(shortID) > 12 {
 			shortID = shortID[:12]
 		}
+		dbType := DetectDBType(ctr.Image)
+		var dbUser, dbName string
+		if dbType != "" {
+			if ins, iErr := c.InspectContainer(ctx, ctr.ID); iErr == nil && ins != nil {
+				env := parseEnvSlice(ins.Config.Env)
+				switch dbType {
+				case "db_postgres":
+					dbUser = firstNonEmpty(env["POSTGRES_USER"], env["PGUSER"], "postgres")
+					dbName = firstNonEmpty(env["POSTGRES_DB"], env["PGDATABASE"])
+				case "db_mysql":
+					if env["MYSQL_ROOT_PASSWORD"] != "" || env["MARIADB_ROOT_PASSWORD"] != "" || env["MYSQL_ALLOW_EMPTY_PASSWORD"] != "" || env["MARIADB_ALLOW_EMPTY_PASSWORD"] != "" {
+						dbUser = "root"
+					} else {
+						dbUser = firstNonEmpty(env["MYSQL_USER"], env["MARIADB_USER"], "root")
+					}
+					dbName = firstNonEmpty(env["MYSQL_DATABASE"], env["MARIADB_DATABASE"])
+				case "db_mongo":
+					dbUser = env["MONGO_INITDB_ROOT_USERNAME"]
+					dbName = env["MONGO_INITDB_DATABASE"]
+				}
+			}
+		}
 		out = append(out, DiscoveredContainer{
 			ID:             ctr.ID,
 			ShortID:        shortID,
@@ -64,7 +88,9 @@ func (c *Client) DiscoverResources(ctx context.Context) ([]DiscoveredContainer, 
 			Status:         ctr.Status,
 			ComposeProject: ctr.Labels["com.docker.compose.project"],
 			ComposeService: ctr.Labels["com.docker.compose.service"],
-			DetectedDBType: DetectDBType(ctr.Image),
+			DetectedDBType: dbType,
+			DetectedDBUser: dbUser,
+			DetectedDBName: dbName,
 			Mounts:         ctr.Mounts,
 		})
 	}

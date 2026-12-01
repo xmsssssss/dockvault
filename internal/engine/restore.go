@@ -692,7 +692,7 @@ func (m *Manager) ExecuteRestore(ctx context.Context, taskID string, req Restore
 			}
 
 			logf("正在向容器 [%s] 执行热导入 (%s)...", mp.TargetContainer, mp.UnitType)
-			if err := m.Docker.RestoreDatabase(ctx, docker.DBSpec{
+			dbSpec, credNote := m.Docker.ResolveDBSpec(ctx, docker.DBSpec{
 				Type:      mp.UnitType,
 				Container: mp.TargetContainer,
 				DBName:    mp.DBName,
@@ -700,7 +700,11 @@ func (m *Manager) ExecuteRestore(ctx context.Context, taskID string, req Restore
 				Password:  mp.DBPass,
 				Host:      mp.DBHost,
 				Port:      mp.DBPort,
-			}, localDump); err != nil {
+			})
+			if credNote != "" {
+				logf("数据库 [%s] %s", mp.TargetContainer, credNote)
+			}
+			if err := m.Docker.RestoreDatabase(ctx, dbSpec, localDump); err != nil {
 				return err
 			}
 			logf("数据库 [%s] 热导入成功!", mp.TargetContainer)

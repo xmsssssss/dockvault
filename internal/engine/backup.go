@@ -168,7 +168,25 @@ func (m *Manager) PreflightProject(ctx context.Context, projectID uint) (*Prefli
 				res.OK = false
 				res.Errors = append(res.Errors, fmt.Sprintf("[%s] 数据库导出工具检测失败 (%s): %v", u.Name, target, err))
 			} else {
-				res.Checks = append(res.Checks, fmt.Sprintf("[%s] 数据库工具就绪 (%s)", u.Name, tool))
+				dbPass, _ := crypto.DecryptString(m.Cfg.MasterKey, u.DBPassEnc)
+				resolved, note := m.Docker.ResolveDBSpec(ctx, docker.DBSpec{
+					Type:      u.UnitType,
+					Container: target,
+					DBName:    u.DBName,
+					User:      u.DBUser,
+					Password:  dbPass,
+					Host:      u.DBHost,
+					Port:      u.DBPort,
+					Path:      u.SourcePath,
+				})
+				msg := fmt.Sprintf("[%s] 数据库工具就绪 (%s)", u.Name, tool)
+				if resolved.User != "" {
+					msg += fmt.Sprintf(", 凭据用户=%s", resolved.User)
+				}
+				if note != "" {
+					msg += " (" + note + ")"
+				}
+				res.Checks = append(res.Checks, msg)
 			}
 		}
 	}
@@ -446,7 +464,7 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 			dumpPath := filepath.Join(dumpDir, dumpName)
 
 			logf("执行数据库热备 [%s] (%s -> %s)...", u.Name, u.UnitType, target)
-			bytesDumped, err := m.Docker.DumpDatabase(ctx, docker.DBSpec{
+			dbSpec, credNote := m.Docker.ResolveDBSpec(ctx, docker.DBSpec{
 				Type:      u.UnitType,
 				Container: target,
 				DBName:    u.DBName,
@@ -456,7 +474,11 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 				Port:      u.DBPort,
 				Path:      u.SourcePath,
 				ExtraArgs: u.DBExtraArgs,
-			}, dumpPath)
+			})
+			if credNote != "" {
+				logf("数据库 [%s] %s", u.Name, credNote)
+			}
+			bytesDumped, err := m.Docker.DumpDatabase(ctx, dbSpec, dumpPath)
 			if err != nil {
 				return finishWithErr(fmt.Errorf("db dump %s: %w", u.Name, err))
 			}
@@ -471,7 +493,7 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 				ArchivePrefix: unitPrefix,
 				ContainerName: target,
 				DBName:        u.DBName,
-				DBUser:        u.DBUser,
+				DBUser:        dbSpec.User,
 				DumpFilename:  dumpName,
 			})
 		}

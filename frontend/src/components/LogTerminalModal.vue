@@ -80,15 +80,12 @@ watch(
     if (!visible) return
     lines.value = initialText ? initialText.split('\n').filter(Boolean) : []
     if (key) {
-      try {
-        const hist = await api<{ lines: string[] }>(`/api/tasks/${encodeURIComponent(key)}/logs?history=1`)
-        if (hist.lines && hist.lines.length > 0) {
-          lines.value = hist.lines
-        }
-      } catch {
-        // ignore if only static initialText
-      }
+      let replacedInitial = false
       unsub = subscribeTaskLogs(key, async (line) => {
+        if (!replacedInitial && initialText) {
+          lines.value = []
+          replacedInitial = true
+        }
         lines.value.push(line)
         await nextTick()
         if (boxRef.value) {

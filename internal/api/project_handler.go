@@ -440,18 +440,23 @@ func (s *Server) StreamTaskLogs(c *gin.Context) {
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 
-	ch, unsub := s.Mgr.Logs.Subscribe(taskKey)
+	afterSeq := 0
+	if lastID := c.GetHeader("Last-Event-ID"); lastID != "" {
+		afterSeq, _ = strconv.Atoi(lastID)
+	}
+	ch, unsub := s.Mgr.Logs.SubscribeAfter(taskKey, afterSeq)
 	defer unsub()
 
 	c.Stream(func(w io.Writer) bool {
 		select {
 		case <-c.Request.Context().Done():
 			return false
-		case line, ok := <-ch:
+		case entry, ok := <-ch:
 			if !ok {
 				return false
 			}
-			c.SSEvent("log", line)
+			_, _ = fmt.Fprintf(w, "id:%d\n", entry.Seq)
+			c.SSEvent("log", entry.Line)
 			return true
 		case <-time.After(15 * time.Second):
 			c.SSEvent("ping", "keepalive")

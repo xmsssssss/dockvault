@@ -33,30 +33,40 @@ type GlobalSettings struct {
 }
 
 // LogBroadcaster fans out live task logs to SSE subscribers and keeps an in-memory ring buffer.
+type LogEntry struct {
+	Seq  int
+	Line string
+}
+
 type LogBroadcaster struct {
 	mu      sync.RWMutex
-	buffers map[string][]string
-	subs    map[string]map[chan string]struct{}
+	buffers map[string][]LogEntry
+	nextSeq map[string]int
+	subs    map[string]map[chan LogEntry]struct{}
 }
 
 func NewLogBroadcaster() *LogBroadcaster {
 	return &LogBroadcaster{
-		buffers: make(map[string][]string),
-		subs:    make(map[string]map[chan string]struct{}),
+		buffers: make(map[string][]LogEntry),
+		nextSeq: make(map[string]int),
+		subs:    make(map[string]map[chan LogEntry]struct{}),
 	}
 }
 
 func (lb *LogBroadcaster) Append(taskKey, line string) {
 	formatted := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), line)
 	lb.mu.Lock()
-	buf := append(lb.buffers[taskKey], formatted)
+	seq := lb.nextSeq[taskKey] + 1
+	lb.nextSeq[taskKey] = seq
+	entry := LogEntry{Seq: seq, Line: formatted}
+	buf := append(lb.buffers[taskKey], entry)
 	if len(buf) > 500 {
 		buf = buf[len(buf)-500:]
 	}
 	lb.buffers[taskKey] = buf
 	for ch := range lb.subs[taskKey] {
 		select {
-		case ch <- formatted:
+		case ch <- entry:
 		default:
 		}
 	}
@@ -68,27 +78,34 @@ func (lb *LogBroadcaster) GetHistory(taskKey string) []string {
 	defer lb.mu.RUnlock()
 	src := lb.buffers[taskKey]
 	out := make([]string, len(src))
-	copy(out, src)
+	for i, e := range src {
+		out[i] = e.Line
+	}
 	return out
 }
 
-func (lb *LogBroadcaster) Subscribe(taskKey string) (<-chan string, func()) {
-	ch := make(chan string, 64)
-	lb.mu.Lock()
-	if lb.subs[taskKey] == nil {
-		lb.subs[taskKey] = make(map[chan string]struct{})
-	}
-	lb.subs[taskKey][ch] = struct{}{}
-	history := make([]string, len(lb.buffers[taskKey]))
-	copy(history, lb.buffers[taskKey])
-	lb.mu.Unlock()
+func (lb *LogBroadcaster) Subscribe(taskKey string) (<-chan LogEntry, func()) {
+	return lb.SubscribeAfter(taskKey, 0)
+}
 
-	for _, line := range history {
-		select {
-		case ch <- line:
-		default:
+func (lb *LogBroadcaster) SubscribeAfter(taskKey string, afterSeq int) (<-chan LogEntry, func()) {
+	lb.mu.Lock()
+	var history []LogEntry
+	for _, e := range lb.buffers[taskKey] {
+		if e.Seq > afterSeq {
+			history = append(history, e)
 		}
 	}
+	capSize := len(history) + 128
+	ch := make(chan LogEntry, capSize)
+	for _, e := range history {
+		ch <- e
+	}
+	if lb.subs[taskKey] == nil {
+		lb.subs[taskKey] = make(map[chan LogEntry]struct{})
+	}
+	lb.subs[taskKey][ch] = struct{}{}
+	lb.mu.Unlock()
 
 	unsub := func() {
 		lb.mu.Lock()
