@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"time"
@@ -40,17 +41,40 @@ type DailyTrend struct {
 	FailedCount   int    `json:"failed_count"`
 }
 
-func (s *Server) DashboardOverview(c *gin.Context) {
+type OverviewSummary struct {
+	ServerID            string `json:"server_id"`
+	DockerOK            bool   `json:"docker_ok"`
+	FreeDiskMB          int64  `json:"free_disk_mb"`
+	ProjectCount        int    `json:"project_count"`
+	EnabledProjectCount int    `json:"enabled_project_count"`
+	StorageCount        int64  `json:"storage_count"`
+	TotalBackups        int64  `json:"total_backups"`
+	Success24h          int64  `json:"success_24h"`
+	Failed24h           int64  `json:"failed_24h"`
+	ActiveRemoteBytes   int64  `json:"active_remote_bytes"`
+	TotalOriginalBytes  int64  `json:"total_original_bytes"`
+	TotalArchiveBytes   int64  `json:"total_archive_bytes"`
+}
+
+type OverviewData struct {
+	Summary       OverviewSummary       `json:"summary"`
+	ProjectStats  []*ProjectStat        `json:"project_stats"`
+	Trends        []DailyTrend          `json:"trends"`
+	RecentRecords []models.BackupRecord `json:"recent_records"`
+}
+
+func (s *Server) buildOverviewData(ctx context.Context, projectFilterID, trendDays int) OverviewData {
+	if trendDays <= 0 || trendDays > 30 {
+		trendDays = 30
+	}
 	settings := s.Mgr.GetSettings()
-	dockerOK := s.Mgr.Docker.Ping(c.Request.Context()) == nil
+	dockerOK := s.Mgr.Docker.Ping(ctx) == nil
 
 	var projects []models.Project
 	s.Mgr.DB.Order("id ASC").Find(&projects)
 
 	var allRecords []models.BackupRecord
 	s.Mgr.DB.Where("project_id > 0").Find(&allRecords)
-
-	projectFilterID, _ := strconv.Atoi(c.Query("project_id"))
 
 	// Build per-project stats
 	statsMap := make(map[uint]*ProjectStat, len(projects))
@@ -71,11 +95,11 @@ func (s *Server) DashboardOverview(c *gin.Context) {
 	var totalRemoteActiveBytes, totalOriginalBytes, totalArchiveBytes int64
 	cutoff24h := time.Now().Add(-24 * time.Hour)
 
-	// Prepare 30-day trend buckets
+	// Prepare trend buckets
 	now := time.Now()
-	trendMap := make(map[string]*DailyTrend, 30)
-	trendDates := make([]string, 0, 30)
-	for i := 29; i >= 0; i-- {
+	trendMap := make(map[string]*DailyTrend, trendDays)
+	trendDates := make([]string, 0, trendDays)
+	for i := trendDays - 1; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i).Format("2006-01-02")
 		trendDates = append(trendDates, d)
 		trendMap[d] = &DailyTrend{Date: d}
@@ -152,7 +176,7 @@ func (s *Server) DashboardOverview(c *gin.Context) {
 		projectStats = append(projectStats, ps)
 	}
 
-	trends := make([]DailyTrend, 0, 30)
+	trends := make([]DailyTrend, 0, trendDays)
 	for _, d := range trendDates {
 		trends = append(trends, *trendMap[d])
 	}
@@ -163,23 +187,28 @@ func (s *Server) DashboardOverview(c *gin.Context) {
 	var recentRecords []models.BackupRecord
 	s.Mgr.DB.Order("started_at DESC").Limit(12).Find(&recentRecords)
 
-	c.JSON(http.StatusOK, gin.H{
-		"summary": gin.H{
-			"server_id":                settings.ServerID,
-			"docker_ok":                dockerOK,
-			"free_disk_mb":             s.Mgr.FreeTempDiskMB(),
-			"project_count":            len(projects),
-			"enabled_project_count":    enabledCount,
-			"storage_count":            storageCount,
-			"total_backups":            totalBackups,
-			"success_24h":              success24h,
-			"failed_24h":               failed24h,
-			"active_remote_bytes":      totalRemoteActiveBytes,
-			"total_original_bytes":     totalOriginalBytes,
-			"total_archive_bytes":      totalArchiveBytes,
+	return OverviewData{
+		Summary: OverviewSummary{
+			ServerID:            settings.ServerID,
+			DockerOK:            dockerOK,
+			FreeDiskMB:          s.Mgr.FreeTempDiskMB(),
+			ProjectCount:        len(projects),
+			EnabledProjectCount: enabledCount,
+			StorageCount:        storageCount,
+			TotalBackups:        totalBackups,
+			Success24h:          success24h,
+			Failed24h:           failed24h,
+			ActiveRemoteBytes:   totalRemoteActiveBytes,
+			TotalOriginalBytes:  totalOriginalBytes,
+			TotalArchiveBytes:   totalArchiveBytes,
 		},
-		"project_stats":  projectStats,
-		"trends":         trends,
-		"recent_records": recentRecords,
-	})
+		ProjectStats:  projectStats,
+		Trends:        trends,
+		RecentRecords: recentRecords,
+	}
+}
+
+func (s *Server) DashboardOverview(c *gin.Context) {
+	projectFilterID, _ := strconv.Atoi(c.Query("project_id"))
+	c.JSON(http.StatusOK, s.buildOverviewData(c.Request.Context(), projectFilterID, 30))
 }

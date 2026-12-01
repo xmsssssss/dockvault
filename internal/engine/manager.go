@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -18,6 +20,22 @@ import (
 	"gorm.io/gorm"
 )
 
+// MCPSettings configures external Model Context Protocol (MCP) access for AI agents.
+type MCPSettings struct {
+	Enabled    bool   `json:"enabled"`
+	AllowWrite bool   `json:"allow_write"`
+	Token      string `json:"token"`
+}
+
+// GenerateMCPToken returns a cryptographically random bearer token for MCP clients.
+func GenerateMCPToken() string {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("dv_mcp_%d", time.Now().UnixNano())
+	}
+	return "dv_mcp_" + hex.EncodeToString(b)
+}
+
 // GlobalSettings represents mutable system settings stored in SQLite.
 type GlobalSettings struct {
 	ServerID             string        `json:"server_id"`
@@ -30,6 +48,7 @@ type GlobalSettings struct {
 	UploadRateLimitKB    int           `json:"upload_rate_limit_kb"`
 	UploadRetries        int           `json:"upload_retries"`
 	Notify               notify.Config `json:"notify"`
+	MCP                  MCPSettings   `json:"mcp"`
 }
 
 // LogBroadcaster fans out live task logs to SSE subscribers and keeps an in-memory ring buffer.
@@ -260,6 +279,7 @@ func (m *Manager) GetSettings() GlobalSettings {
 	for _, ptr := range s.Notify.SecretPtrs() {
 		*ptr = m.maybeDecrypt(*ptr)
 	}
+	s.MCP.Token = m.maybeDecrypt(s.MCP.Token)
 	return s
 }
 
@@ -275,6 +295,11 @@ func (m *Manager) SaveSettings(s GlobalSettings) error {
 			if enc, err := crypto.EncryptString(m.Cfg.MasterKey, *ptr); err == nil {
 				*ptr = "enc:" + enc
 			}
+		}
+	}
+	if toStore.MCP.Token != "" && !strings.HasPrefix(toStore.MCP.Token, "enc:") {
+		if enc, err := crypto.EncryptString(m.Cfg.MasterKey, toStore.MCP.Token); err == nil {
+			toStore.MCP.Token = "enc:" + enc
 		}
 	}
 

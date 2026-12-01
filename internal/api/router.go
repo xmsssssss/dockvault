@@ -90,12 +90,22 @@ func NewRouter(mgr *engine.Manager) *gin.Engine {
 
 			auth.GET("/settings", s.GetSettings)
 			auth.PUT("/settings", s.UpdateSettings)
+			auth.GET("/settings/mcp/token", s.RevealMCPToken)
+			auth.POST("/settings/mcp/rotate-token", s.RotateMCPToken)
 			auth.POST("/settings/test-notify", s.TestNotify)
 			auth.POST("/settings/self-backup", s.TriggerSelfBackup)
 			auth.GET("/settings/export", s.ExportConfig)
 			auth.POST("/settings/import", s.ImportConfig)
 			auth.GET("/audit-logs", s.ListAuditLogs)
 		}
+	}
+
+	mcpGroup := r.Group("/mcp")
+	mcpGroup.Use(s.MCPAuthMiddleware())
+	{
+		mcpGroup.Any("", s.HandleMCPStreamable)
+		mcpGroup.GET("/sse", s.HandleMCPSSE)
+		mcpGroup.POST("/message", s.HandleMCPMessage)
 	}
 
 	// Serve embedded Vue SPA
@@ -139,7 +149,8 @@ func corsMiddleware() gin.HandlerFunc {
 		if origin != "" {
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Access-Control-Allow-Credentials", "true")
-			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-MCP-Token, Mcp-Session-Id, Last-Event-ID")
+			c.Header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		}
 		if c.Request.Method == http.MethodOptions {

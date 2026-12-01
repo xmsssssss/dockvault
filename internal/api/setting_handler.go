@@ -22,6 +22,9 @@ func (s *Server) GetSettings(c *gin.Context) {
 			*ptr = secretKeepSentinel
 		}
 	}
+	if masked.MCP.Token != "" {
+		masked.MCP.Token = secretKeepSentinel
+	}
 	c.JSON(http.StatusOK, masked)
 }
 
@@ -33,12 +36,42 @@ func (s *Server) UpdateSettings(c *gin.Context) {
 	}
 	cur := s.Mgr.GetSettings()
 	restoreNotifySentinels(&req.Notify, &cur.Notify)
+	if req.MCP.Token == secretKeepSentinel {
+		req.MCP.Token = cur.MCP.Token
+	}
+	if req.MCP.Enabled && req.MCP.Token == "" {
+		req.MCP.Token = engine.GenerateMCPToken()
+	}
 	if err := s.Mgr.SaveSettings(req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	s.recordAudit(c, "update_settings", "global", "server_id="+req.ServerID)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) RevealMCPToken(c *gin.Context) {
+	cur := s.Mgr.GetSettings()
+	c.JSON(http.StatusOK, gin.H{
+		"enabled":     cur.MCP.Enabled,
+		"allow_write": cur.MCP.AllowWrite,
+		"token":       cur.MCP.Token,
+	})
+}
+
+func (s *Server) RotateMCPToken(c *gin.Context) {
+	cur := s.Mgr.GetSettings()
+	cur.MCP.Token = engine.GenerateMCPToken()
+	if err := s.Mgr.SaveSettings(cur); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	s.recordAudit(c, "rotate_mcp_token", "mcp", "rotated external MCP bearer token")
+	c.JSON(http.StatusOK, gin.H{
+		"enabled":     cur.MCP.Enabled,
+		"allow_write": cur.MCP.AllowWrite,
+		"token":       cur.MCP.Token,
+	})
 }
 
 func (s *Server) TestNotify(c *gin.Context) {
@@ -95,6 +128,7 @@ func (s *Server) ExportConfig(c *gin.Context) {
 	for _, ptr := range settings.Notify.SecretPtrs() {
 		*ptr = ""
 	}
+	settings.MCP.Token = ""
 
 	var storages []models.StorageTarget
 	s.Mgr.DB.Find(&storages)

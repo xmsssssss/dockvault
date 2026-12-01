@@ -133,6 +133,57 @@
       </template>
     </n-card>
 
+    <n-card title="对外 MCP 接入 (AI 控制与统计)" size="small">
+      <n-space vertical :size="12">
+        <n-alert type="info" size="small">
+          支持标准 <strong>MCP Streamable HTTP</strong>（<code>/mcp</code>）与 <strong>HTTP+SSE</strong>（<code>/mcp/sse</code>）双协议接入，可让 Claude / Cursor / Antigravity / Cherry Studio 等 AI 助手读取统计总览、排查失败日志及按权限控制备份任务。
+        </n-alert>
+        <n-form label-placement="left" label-width="170">
+          <n-grid :cols="2" :x-gap="16">
+            <n-gi>
+              <n-form-item label="启用对外 MCP 服务">
+                <n-switch v-model:value="settings.mcp.enabled" />
+              </n-form-item>
+            </n-gi>
+            <n-gi>
+              <n-form-item label="允许 AI 执行控制操作">
+                <n-space align="center">
+                  <n-switch v-model:value="settings.mcp.allow_write" />
+                  <n-text depth="3" style="font-size: 12px;">
+                    {{ settings.mcp.allow_write ? '读写控制（可触发/终止备份）' : '仅只读（仅统计/查询/预检）' }}
+                  </n-text>
+                </n-space>
+              </n-form-item>
+            </n-gi>
+            <n-gi :span="2">
+              <n-form-item label="MCP 访问密钥 (Token)">
+                <n-space style="width: 100%;" align="center">
+                  <n-input
+                    :value="mcpPlainToken || (settings.mcp.token ? '••••••••••••••••••••••••' : '未生成（保存启用后自动生成）')"
+                    readonly
+                    style="width: 360px;"
+                  />
+                  <n-button size="small" @click="revealMcpToken">{{ mcpPlainToken ? '隐藏' : '查看密钥' }}</n-button>
+                  <n-button size="small" type="warning" secondary @click="rotateMcpToken">重置 Token</n-button>
+                  <n-button size="small" type="primary" secondary @click="copyMcpConfig('http')">复制 Streamable HTTP JSON</n-button>
+                  <n-button size="small" secondary @click="copyMcpConfig('sse')">复制 SSE JSON</n-button>
+                </n-space>
+              </n-form-item>
+            </n-gi>
+          </n-grid>
+        </n-form>
+        <n-code v-if="mcpConfigPreview" :code="mcpConfigPreview" language="json" word-wrap />
+        <n-text depth="3" style="font-size: 12px;">
+          已开放工具：get_overview_stats（全局统计与趋势）、list_projects、list_backup_records、get_task_logs、list_docker_resources、preflight_project；控制工具（需开启允许控制）：trigger_backup、cancel_task、toggle_project、verify_backup_record、run_self_backup。
+        </n-text>
+      </n-space>
+      <template #footer>
+        <n-space justify="end">
+          <n-button type="primary" size="small" @click="saveSettings" :loading="saving">保存 MCP 开关配置</n-button>
+        </n-space>
+      </template>
+    </n-card>
+
     <n-grid :cols="2" :x-gap="16">
       <n-gi>
         <n-card title="修改管理员密码" size="small">
@@ -223,7 +274,46 @@ const settings = reactive<any>({
     smtp_user: '',
     smtp_pass: '',
     smtp_to: ''
+  },
+  mcp: {
+    enabled: false,
+    allow_write: true,
+    token: ''
   }
+})
+
+const mcpPlainToken = ref('')
+const mcpConfigMode = ref<'http' | 'sse'>('http')
+const mcpConfigPreview = computed(() => {
+  const tok = mcpPlainToken.value || '<你的MCP_TOKEN>'
+  const base = window.location.origin
+  if (mcpConfigMode.value === 'sse') {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          dockvault: {
+            url: `${base}/mcp/sse?token=${tok}`
+          }
+        }
+      },
+      null,
+      2
+    )
+  }
+  return JSON.stringify(
+    {
+      mcpServers: {
+        dockvault: {
+          url: `${base}/mcp`,
+          headers: {
+            Authorization: `Bearer ${tok}`
+          }
+        }
+      }
+    },
+    null,
+    2
+  )
 })
 
 const pwd = reactive({ old_password: '', new_password: '' })
@@ -249,6 +339,7 @@ async function loadAll() {
   ])
   Object.assign(settings, s)
   if (!settings.notify) settings.notify = {}
+  if (!settings.mcp) settings.mcp = { enabled: false, allow_write: true, token: '' }
   storages.value = stList
   Object.assign(me, userInfo)
   auditLogs.value = logs
@@ -259,10 +350,52 @@ async function saveSettings() {
   try {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(settings) })
     msg.success('全局设置已保存')
+    await loadAll()
   } catch (e: any) {
     msg.error(e.message)
   } finally {
     saving.value = false
+  }
+}
+
+async function revealMcpToken() {
+  if (mcpPlainToken.value) {
+    mcpPlainToken.value = ''
+    return
+  }
+  try {
+    const res = await api<{ token: string }>('/api/settings/mcp/token')
+    if (!res.token) {
+      msg.warning('尚未生成 MCP Token，可先启用 MCP 并保存，或点击重置 Token')
+      return
+    }
+    mcpPlainToken.value = res.token
+  } catch (e: any) {
+    msg.error(e.message)
+  }
+}
+
+async function rotateMcpToken() {
+  try {
+    const res = await api<{ token: string }>('/api/settings/mcp/rotate-token', { method: 'POST' })
+    mcpPlainToken.value = res.token
+    settings.mcp.token = '__KEEP_EXISTING__'
+    msg.success('已重置 MCP 访问 Token')
+  } catch (e: any) {
+    msg.error(e.message)
+  }
+}
+
+async function copyMcpConfig(mode: 'http' | 'sse') {
+  mcpConfigMode.value = mode
+  if (!mcpPlainToken.value) {
+    await revealMcpToken()
+  }
+  try {
+    await navigator.clipboard.writeText(mcpConfigPreview.value)
+    msg.success(`已复制 MCP (${mode === 'http' ? 'Streamable HTTP' : 'SSE'}) 配置 JSON`)
+  } catch {
+    msg.info('已更新下方预览配置，请手动复制')
   }
 }
 
