@@ -1,0 +1,286 @@
+package engine
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"dockvault/internal/config"
+	"dockvault/internal/crypto"
+	"dockvault/internal/docker"
+	"dockvault/internal/models"
+	"dockvault/internal/notify"
+
+	"gorm.io/gorm"
+)
+
+// GlobalSettings represents mutable system settings stored in SQLite.
+type GlobalSettings struct {
+	ServerID             string        `json:"server_id"`
+	SelfBackupEnabled    bool          `json:"self_backup_enabled"`
+	SelfBackupStorageID  uint          `json:"self_backup_storage_id"`
+	SelfBackupCron       string        `json:"self_backup_cron"`
+	SelfBackupKeep       int           `json:"self_backup_keep"`
+	MaxConcurrentBackups int           `json:"max_concurrent_backups"`
+	MinFreeDiskMB        int64         `json:"min_free_disk_mb"`
+	UploadRateLimitKB    int           `json:"upload_rate_limit_kb"`
+	UploadRetries        int           `json:"upload_retries"`
+	Notify               notify.Config `json:"notify"`
+}
+
+// LogBroadcaster fans out live task logs to SSE subscribers and keeps an in-memory ring buffer.
+type LogBroadcaster struct {
+	mu      sync.RWMutex
+	buffers map[string][]string
+	subs    map[string]map[chan string]struct{}
+}
+
+func NewLogBroadcaster() *LogBroadcaster {
+	return &LogBroadcaster{
+		buffers: make(map[string][]string),
+		subs:    make(map[string]map[chan string]struct{}),
+	}
+}
+
+func (lb *LogBroadcaster) Append(taskKey, line string) {
+	formatted := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), line)
+	lb.mu.Lock()
+	buf := append(lb.buffers[taskKey], formatted)
+	if len(buf) > 500 {
+		buf = buf[len(buf)-500:]
+	}
+	lb.buffers[taskKey] = buf
+	for ch := range lb.subs[taskKey] {
+		select {
+		case ch <- formatted:
+		default:
+		}
+	}
+	lb.mu.Unlock()
+}
+
+func (lb *LogBroadcaster) GetHistory(taskKey string) []string {
+	lb.mu.RLock()
+	defer lb.mu.RUnlock()
+	src := lb.buffers[taskKey]
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
+}
+
+func (lb *LogBroadcaster) Subscribe(taskKey string) (<-chan string, func()) {
+	ch := make(chan string, 64)
+	lb.mu.Lock()
+	if lb.subs[taskKey] == nil {
+		lb.subs[taskKey] = make(map[chan string]struct{})
+	}
+	lb.subs[taskKey][ch] = struct{}{}
+	history := make([]string, len(lb.buffers[taskKey]))
+	copy(history, lb.buffers[taskKey])
+	lb.mu.Unlock()
+
+	for _, line := range history {
+		select {
+		case ch <- line:
+		default:
+		}
+	}
+
+	unsub := func() {
+		lb.mu.Lock()
+		if m := lb.subs[taskKey]; m != nil {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(lb.subs, taskKey)
+			}
+		}
+		lb.mu.Unlock()
+		close(ch)
+	}
+	return ch, unsub
+}
+
+// Manager coordinates backups, restores, concurrency locks, settings, and scheduling.
+type Manager struct {
+	Cfg       *config.Config
+	DB        *gorm.DB
+	Docker    *docker.Client
+	Logs      *LogBroadcaster
+	Scheduler *Scheduler
+
+	semMu        sync.Mutex
+	sem          chan struct{}
+	projectLocks sync.Map // uint -> *sync.Mutex
+}
+
+// NewManager constructs the core Engine Manager.
+func NewManager(cfg *config.Config, db *gorm.DB, dockerClient *docker.Client) *Manager {
+	m := &Manager{
+		Cfg:    cfg,
+		DB:     db,
+		Docker: dockerClient,
+		Logs:   NewLogBroadcaster(),
+		sem:    make(chan struct{}, cfg.MaxConcurrentBackups),
+	}
+	m.ensureDefaultSettings()
+	m.Scheduler = NewScheduler(m)
+	return m
+}
+
+func (m *Manager) acquireProjectLock(projectID uint) func() {
+	v, _ := m.projectLocks.LoadOrStore(projectID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	if !mu.TryLock() {
+		return nil
+	}
+	return func() { mu.Unlock() }
+}
+
+func (m *Manager) acquireSemaphore() {
+	m.semMu.Lock()
+	sem := m.sem
+	m.semMu.Unlock()
+	sem <- struct{}{}
+}
+
+func (m *Manager) releaseSemaphore() {
+	m.semMu.Lock()
+	sem := m.sem
+	m.semMu.Unlock()
+	<-sem
+}
+
+func (m *Manager) ensureDefaultSettings() {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "server-01"
+	}
+	serverID := m.Cfg.ServerID
+	if serverID == "" {
+		serverID = hostname
+	}
+	var existing models.Setting
+	if err := m.DB.First(&existing, "key = ?", "global_settings").Error; err != nil {
+		def := GlobalSettings{
+			ServerID:             serverID,
+			SelfBackupEnabled:    false,
+			SelfBackupCron:       "30 3 * * *",
+			SelfBackupKeep:       7,
+			MaxConcurrentBackups: m.Cfg.MaxConcurrentBackups,
+			MinFreeDiskMB:        m.Cfg.MinFreeDiskMB,
+			UploadRateLimitKB:    0,
+			UploadRetries:        3,
+		}
+		_ = m.SaveSettings(def)
+	} else if m.Cfg.ServerID != "" {
+		s := m.GetSettings()
+		if s.ServerID != m.Cfg.ServerID {
+			s.ServerID = m.Cfg.ServerID
+			_ = m.SaveSettings(s)
+		}
+	}
+}
+
+// GetSettings loads GlobalSettings from SQLite, decrypting sensitive notification fields.
+func (m *Manager) GetSettings() GlobalSettings {
+	var row models.Setting
+	var s GlobalSettings
+	if err := m.DB.First(&row, "key = ?", "global_settings").Error; err == nil && row.Value != "" {
+		_ = json.Unmarshal([]byte(row.Value), &s)
+	}
+	if s.ServerID == "" {
+		hostname, _ := os.Hostname()
+		if hostname == "" {
+			hostname = "server-01"
+		}
+		s.ServerID = hostname
+	}
+	if s.SelfBackupCron == "" {
+		s.SelfBackupCron = "30 3 * * *"
+	}
+	if s.SelfBackupKeep <= 0 {
+		s.SelfBackupKeep = 7
+	}
+	if s.MaxConcurrentBackups <= 0 {
+		s.MaxConcurrentBackups = m.Cfg.MaxConcurrentBackups
+	}
+	if s.MinFreeDiskMB <= 0 {
+		s.MinFreeDiskMB = m.Cfg.MinFreeDiskMB
+	}
+	if s.UploadRetries <= 0 {
+		s.UploadRetries = 3
+	}
+	// Decrypt secrets stored encrypted with prefix "enc:"
+	s.Notify.TelegramBotToken = m.maybeDecrypt(s.Notify.TelegramBotToken)
+	s.Notify.SMTPPass = m.maybeDecrypt(s.Notify.SMTPPass)
+	return s
+}
+
+// SaveSettings persists GlobalSettings and updates runtime scheduler/semaphore.
+func (m *Manager) SaveSettings(s GlobalSettings) error {
+	toStore := s
+	toStore.ServerID = sanitizeSlug(toStore.ServerID)
+	if toStore.ServerID == "" {
+		toStore.ServerID = "server-01"
+	}
+	if toStore.Notify.TelegramBotToken != "" && !strings.HasPrefix(toStore.Notify.TelegramBotToken, "enc:") {
+		if enc, err := crypto.EncryptString(m.Cfg.MasterKey, toStore.Notify.TelegramBotToken); err == nil {
+			toStore.Notify.TelegramBotToken = "enc:" + enc
+		}
+	}
+	if toStore.Notify.SMTPPass != "" && !strings.HasPrefix(toStore.Notify.SMTPPass, "enc:") {
+		if enc, err := crypto.EncryptString(m.Cfg.MasterKey, toStore.Notify.SMTPPass); err == nil {
+			toStore.Notify.SMTPPass = "enc:" + enc
+		}
+	}
+
+	b, err := json.Marshal(toStore)
+	if err != nil {
+		return err
+	}
+	row := models.Setting{
+		Key:       "global_settings",
+		Value:     string(b),
+		UpdatedAt: time.Now(),
+	}
+	if err := m.DB.Save(&row).Error; err != nil {
+		return err
+	}
+
+	if s.MaxConcurrentBackups > 0 {
+		m.semMu.Lock()
+		m.sem = make(chan struct{}, s.MaxConcurrentBackups)
+		m.semMu.Unlock()
+	}
+	if m.Scheduler != nil {
+		m.Scheduler.Reload()
+	}
+	return nil
+}
+
+func (m *Manager) maybeDecrypt(val string) string {
+	if strings.HasPrefix(val, "enc:") {
+		if dec, err := crypto.DecryptString(m.Cfg.MasterKey, strings.TrimPrefix(val, "enc:")); err == nil {
+			return dec
+		}
+	}
+	return val
+}
+
+// FreeTempDiskMB returns available megabytes on the TempDir filesystem.
+func (m *Manager) FreeTempDiskMB() int64 {
+	mb, err := freeDiskMB(m.Cfg.TempDir)
+	if err != nil {
+		return -1
+	}
+	return mb
+}
+
+func sanitizeSlug(s string) string {
+	s = strings.TrimSpace(s)
+	replacer := strings.NewReplacer("/", "-", "\\", "-", " ", "_", "..", "_")
+	return replacer.Replace(s)
+}

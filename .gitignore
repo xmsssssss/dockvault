@@ -1,0 +1,9 @@
+data/
+tmp/
+frontend/node_modules/
+internal/api/web/dist/*
+!internal/api/web/dist/index.html
+*.exe
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,32 @@
+services:
+  dockvault:
+    build: .
+    image: dockvault:latest
+    container_name: dockvault
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=8090
+      - DATA_DIR=/app/data
+      - TEMP_DIR=/app/tmp
+      # 建议为每台服务器设置唯一来源标识，用于 OpenList 多机目录隔离
+      - SERVER_ID=prod-server-01
+      # 可选：首次启动自动创建管理员，也可留空在网页向导中初始化
+      # - ADMIN_USER=admin
+      # - ADMIN_PASS=ChangeMe123!
+      # 恢复容器挂载时使用的轻量辅助镜像
+      - HELPER_IMAGE=alpine:3.20
+      - MAX_CONCURRENT_BACKUPS=2
+      - MIN_FREE_DISK_MB=512
+    volumes:
+      # 自身数据库、热缓存与加密密钥持久化
+      - ./data:/app/data
+      # 临时打包目录（建议放在宿主机空间充足的分区）
+      - ./tmp:/app/tmp
+      # Docker Socket：自动发现容器/卷、启停协同编排、数据库 exec 热备、辅助容器还原
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 只读挂载宿主机持久化目录（防止误操作写坏宿主机文件）
+      - /var/lib/docker/volumes:/host/var/lib/docker/volumes:ro
+      - /opt/docker:/host/opt/docker:ro
