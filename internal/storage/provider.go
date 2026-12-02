@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"path"
 	"strings"
@@ -74,7 +75,12 @@ func NewProvider(target *models.StorageTarget, masterKey []byte) (Provider, erro
 
 func newHTTPClient(skipTLS bool, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: skipTLS}, //nolint:gosec
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: skipTLS}, //nolint:gosec
+		ExpectContinueTimeout: 2 * time.Second,
 	}
 	return &http.Client{
 		Transport: tr,
@@ -118,6 +124,9 @@ func withRetryNotify(ctx context.Context, maxRetries int, onRetry func(attempt i
 			return nil
 		} else {
 			lastErr = err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if i < maxRetries-1 {
 			wait := time.Duration(1<<i) * 5 * time.Second

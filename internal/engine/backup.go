@@ -630,23 +630,44 @@ func (m *Manager) RunProjectBackup(ctx context.Context, projectID uint, triggerT
 
 	logf("开始上传到存储目标 [%s] -> %s", proj.Storage.Name, remoteArchivePath)
 	var lastPct int64 = -1
+	var lastWritten int64
+	uploadStart := time.Now()
+	lastLogAt := uploadStart
 	err = prov.UploadFile(ctx, finalArchivePath, remoteArchivePath, storage.UploadOptions{
 		RateLimitKB: rateLimit,
 		MaxRetries:  settings.UploadRetries,
 		OnProgress: func(written, total int64) {
-			if total > 0 {
-				pct := written * 100 / total
-				if pct == 100 && lastPct != 100 {
-					lastPct = pct
-					logf("上传进度: 100%% (%s / %s)，已发送至存储网关，等待远端写入确认...", formatBytes(written), formatBytes(total))
-				} else if pct != lastPct && pct/10 != lastPct/10 {
-					lastPct = pct
-					logf("上传进度: %d%% (%s / %s)", pct, formatBytes(written), formatBytes(total))
+			if total <= 0 {
+				return
+			}
+			pct := written * 100 / total
+			elapsed := time.Since(uploadStart).Seconds()
+			speedStr := ""
+			if elapsed >= 0.5 && written > 0 {
+				bps := float64(written) / elapsed
+				speedStr = fmt.Sprintf(", 速度 %s/s", formatBytes(int64(bps)))
+				if written < total && bps > 1 {
+					etaSec := int64(float64(total-written) / bps)
+					speedStr += fmt.Sprintf(", 预计剩余 %s", formatETA(etaSec))
 				}
+			}
+			if pct == 100 && lastPct != 100 {
+				lastPct = pct
+				lastWritten = written
+				lastLogAt = time.Now()
+				logf("上传进度: 100%% (%s / %s%s)，已发送至存储网关，等待远端写入确认...", formatBytes(written), formatBytes(total), speedStr)
+			} else if (pct != lastPct && pct/10 != lastPct/10) || (written > lastWritten && time.Since(lastLogAt) >= 8*time.Second) {
+				lastPct = pct
+				lastWritten = written
+				lastLogAt = time.Now()
+				logf("上传进度: %d%% (%s / %s%s)", pct, formatBytes(written), formatBytes(total), speedStr)
 			}
 		},
 		OnRetry: func(attempt int, wait time.Duration, err error) {
 			lastPct = -1
+			lastWritten = 0
+			uploadStart = time.Now().Add(wait)
+			lastLogAt = uploadStart
 			logf("第 %d 次上传失败 (%v)，%s 后自动重试...", attempt, err, wait.Round(time.Second))
 		},
 	})
@@ -1048,4 +1069,14 @@ func formatBytes(b int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.2f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
+func formatETA(sec int64) string {
+	if sec < 60 {
+		return fmt.Sprintf("~%ds", sec)
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("~%dm%ds", sec/60, sec%60)
+	}
+	return fmt.Sprintf("~%dh%dm", sec/3600, (sec%3600)/60)
 }
